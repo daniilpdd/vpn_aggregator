@@ -36,15 +36,15 @@ AppMutex=Global\VpnAggregator.WireGuardNT.Tunnel
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
-Source: "..\dist\vpn_aggregator.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\wireguard.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\wfp\ProtonVPN.CalloutDriver.inf"; DestDir: "{app}\wfp"; Flags: ignoreversion
-Source: "..\dist\wfp\ProtonVPN.CalloutDriver.sys"; DestDir: "{app}\wfp"; Flags: ignoreversion
-Source: "..\dist\wfp\protonvpn.calloutdriver.cat"; DestDir: "{app}\wfp"; Flags: ignoreversion
-Source: "..\dist\LICENSE-WireGuardNT.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\LICENSE-Proton.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\ProtonVPN.CalloutDriver-source.zip"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\vpn_aggregator.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\wireguard.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\wfp\ProtonVPN.CalloutDriver.inf"; DestDir: "{app}\wfp"; Flags: ignoreversion
+Source: "{#Bundle}\wfp\ProtonVPN.CalloutDriver.sys"; DestDir: "{app}\wfp"; Flags: ignoreversion
+Source: "{#Bundle}\wfp\protonvpn.calloutdriver.cat"; DestDir: "{app}\wfp"; Flags: ignoreversion
+Source: "{#Bundle}\LICENSE-WireGuardNT.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\LICENSE-Proton.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\ProtonVPN.CalloutDriver-source.zip"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bundle}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 #ifndef SmokeTest

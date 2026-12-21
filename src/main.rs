@@ -1281,6 +1281,11 @@ impl App {
                     });
                 }
             });
+        } else if self.settings.current().apps.is_empty() {
+            label(
+                ui,
+                "Приложения не выбраны. Чтобы установить ProtonVPN Callout или добавить программу, сначала отключите VPN на вкладке «Подключение».",
+            );
         }
         card(ui, |ui| {
             ui.horizontal(|ui| {

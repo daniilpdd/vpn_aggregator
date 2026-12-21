@@ -10,13 +10,17 @@ use std::{
 };
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::DiInstallDriverW,
-    Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_HASH_NOT_IN_CATALOG, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_DOES_NOT_EXIST, GetLastError,
+    },
     System::{Services::*, SystemInformation::GetSystemDirectoryW},
 };
 
 const SYS: &str = "BA788FFDC1BD95DD4AA0ECCB1B43A5E512EAE09FB2D8D623E7266BDE65D79E00";
 const CAT: &str = "D241CCF64212232D9FAD0B775B63F93298B3621ABA097A0551945C73782EB9E8";
-const INF: &str = "96D0C5AC0114BB2EFA31EC435F1EAA62438B45E9B0CCC9E39F3426DAF30066D5";
+// Exact CRLF bytes covered by the signed catalog, not the LF download.
+const INF: &str = "9DD563293C24DF9D52CD29EF87F59498E507828B0C425BDB3674F8D5BB47AFE9";
 
 pub(super) fn package() -> Result<PathBuf> {
     verified("wfp/ProtonVPN.CalloutDriver.sys", SYS)?;
@@ -62,6 +66,19 @@ fn existing(access: u32) -> Result<Option<Service>> {
     }
 }
 
+fn install_error(code: u32) -> anyhow::Error {
+    let hint = match code {
+        ERROR_FILE_HASH_NOT_IN_CATALOG => {
+            "Файлы драйвера не совпадают с подписанным каталогом. Переустановите VPN Aggregator из актуального установщика."
+        }
+        ERROR_ACCESS_DENIED => {
+            "Отказано в доступе. Запустите VPN Aggregator от имени администратора."
+        }
+        _ => r"Проверьте запись ProtonVPN.CalloutDriver в журнале %windir%\INF\setupapi.dev.log.",
+    };
+    anyhow::anyhow!("Ошибка установки WFP (0x{code:08X}). {hint}")
+}
+
 // Only on explicit request from Setup or the UI. Never install on connect.
 pub fn install() -> Result<String> {
     if existing(SERVICE_QUERY_STATUS)?.is_some() {
@@ -70,9 +87,9 @@ pub fn install() -> Result<String> {
     let path = package()?;
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut reboot = 0;
-    win_bool(unsafe { DiInstallDriverW(ptr::null_mut(), wide.as_ptr(), 0, &mut reboot) }).context(
-        "Установка WFP. Нужны права администратора и поддержка подписанного драйвера в Windows",
-    )?;
+    if unsafe { DiInstallDriverW(ptr::null_mut(), wide.as_ptr(), 0, &mut reboot) } == 0 {
+        return Err(install_error(unsafe { GetLastError() }));
+    }
     if reboot != 0 {
         return Ok("Для завершения установки WFP перезагрузите Windows.".into());
     }
@@ -113,4 +130,17 @@ pub(super) fn start() -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!("Драйвер WFP не запущен")
+}
+
+#[test]
+fn setup_errors_distinguish_catalog_failure_from_permissions() {
+    let catalog = install_error(-536870325_i32 as u32).to_string();
+    assert!(catalog.contains("0xE000024B") && catalog.contains("каталог"));
+    assert!(!catalog.contains("администратор"));
+    assert!(install_error(5).to_string().contains("администратор"));
+    assert!(
+        install_error(0xe0000247)
+            .to_string()
+            .contains("setupapi.dev.log")
+    );
 }
