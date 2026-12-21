@@ -1,5 +1,5 @@
 use super::{verified, win_bool};
-use crate::{stats::Stats, windows::TUN_NAME, wireguard::WireGuard};
+use crate::{stats::Stats, windows, wireguard::WireGuard};
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
 use std::{
@@ -208,14 +208,16 @@ impl Adapter {
     pub fn create(wg: &WireGuard, addr: SocketAddr) -> Result<Self> {
         let config = Buffer::encode(wg, addr)?;
         let api = Api::load()?;
-        let name: Vec<_> = TUN_NAME.encode_utf16().chain([0]).collect();
+        let alias = windows::adapter_name()?;
+        let name: Vec<_> = alias.encode_utf16().chain([0]).collect();
         // SAFETY: NUL terminated names. The new handle is owned only by this
         // object and all driver calls run serially on its worker thread.
         unsafe {
             let handle = (api.create)(name.as_ptr(), windows_sys::w!("WireGuard"), ptr::null());
             if handle.is_null() {
-                return Err(std::io::Error::last_os_error())
-                    .context("Создание WireGuardNT. Запустите от имени администратора");
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("Создание адаптера {alias}. Для подключения нужны права администратора")
+                });
             }
             let mut adapter = Self {
                 handle: AdapterHandle {
@@ -228,6 +230,10 @@ impl Adapter {
                 count: wg.peer.allowed_ips.len(),
             };
             (adapter.api.luid)(handle, &mut adapter.luid);
+            ensure!(
+                adapter.luid.Value != 0,
+                "WireGuardNT не вернул идентификатор адаптера {alias}"
+            );
             win_bool((adapter.api.set_config)(
                 handle,
                 config.0.as_ptr().cast(),
