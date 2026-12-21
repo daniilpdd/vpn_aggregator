@@ -52,11 +52,8 @@ fn round_trip_and_replace() {
     let mut s = read(&file).unwrap();
     s.profile = Some("test.conf".into());
     write(&file, &s).unwrap();
-    s.lists.push(
-        vpn_aggregator::routes::import(&b"::1"[..], "IPv6".into())
-            .unwrap()
-            .into(),
-    );
+    s.lists
+        .push(vpn_aggregator::routes::import(&b"::1"[..], "IPv6".into()).unwrap());
     write(&file, &s).unwrap();
     let s = read(&file).unwrap();
     assert_eq!(s.lists[0].nets[0].to_string(), "::1/128");

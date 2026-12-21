@@ -72,7 +72,8 @@ fn from_ip(ip: IpAddr, data: Network) -> Result<List> {
         .collect::<Result<Vec<_>>>()?;
     Ok(List {
         name: format!("{ip}  ·  {net}  ·  {}", origins.join(", ")),
-        nets: vec![net],
+        nets: [net].into(),
+        disabled: false,
         query: Some(ip.to_string()),
     })
 }
@@ -93,7 +94,8 @@ fn from_as(id: u32, data: Snapshot) -> Result<List> {
     );
     Ok(List {
         name: format!("AS{id}  ·  {} UTC", data.query_time.replace('T', " ")),
-        nets: compact(nets),
+        nets: compact(nets).into(),
+        disabled: false,
         query: Some(format!("AS{id}")),
     })
 }

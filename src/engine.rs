@@ -122,9 +122,10 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         },
     };
     let config = Zeroizing::new(serde_json::to_vec(&config)?);
-    let profile_routes = (!settings.has_rules()).then_some(List {
+    let profile_routes = (!settings.has_rules()).then(|| List {
         name: "AllowedIPs".into(),
-        nets,
+        nets: nets.into(),
+        disabled: false,
         query: None,
     });
     Ok(Plan {
@@ -239,7 +240,7 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
-            lists: vec![import(&b"192.0.2.0/24"[..], "test".into()).unwrap().into()],
+            lists: vec![import(&b"192.0.2.0/24"[..], "test".into()).unwrap()],
             ..Default::default()
         }
     }
@@ -329,7 +330,7 @@ mod tests {
             if mode == "profile" {
                 s = Settings::default();
             } else if mode == "ip" {
-                s.lists = vec![import(&b"127.0.0.1"[..], "local".into())?.into()];
+                s.lists = vec![import(&b"127.0.0.1"[..], "local".into())?];
             } else if mode == "process" {
                 s.add_app(std::env::current_exe()?.to_string_lossy().into_owned());
             }

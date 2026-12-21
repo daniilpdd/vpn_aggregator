@@ -6,26 +6,48 @@ use std::{io::BufRead, net::IpAddr, path::PathBuf, sync::Arc};
 #[derive(Serialize, Deserialize, Clone)]
 pub struct List {
     pub name: String,
-    pub nets: Vec<IpNet>,
+    pub nets: Arc<[IpNet]>,
     pub query: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub profile: Option<PathBuf>,
-    pub lists: Vec<Arc<List>>,
+    pub lists: Vec<List>,
     pub apps: Vec<String>,
 }
 
 impl Settings {
+    pub fn enabled_lists(&self) -> impl Iterator<Item = &List> {
+        self.lists.iter().filter(|list| !list.disabled)
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        self.enabled_lists().any(|list| contains(&list.nets, ip))
+    }
+
+    pub fn upsert_bgp(&mut self, mut list: List) {
+        if let Some(old) = self
+            .lists
+            .iter_mut()
+            .find(|l| l.query.is_some() && l.query == list.query)
+        {
+            list.disabled = old.disabled;
+            *old = list;
+        } else {
+            self.lists.push(list);
+        }
+    }
+
     pub fn has_rules(&self) -> bool {
-        !self.lists.is_empty() || !self.apps.is_empty()
+        !self.apps.is_empty() || self.enabled_lists().next().is_some()
     }
 
     pub fn networks(&self) -> Vec<IpNet> {
         compact(
-            self.lists
-                .iter()
+            self.enabled_lists()
                 .flat_map(|l| l.nets.iter().copied())
                 .collect(),
         )
@@ -101,14 +123,36 @@ pub fn import(mut reader: impl BufRead, name: String) -> Result<List> {
     ensure!(!nets.is_empty(), "Список пуст");
     Ok(List {
         name,
-        nets: compact(nets),
+        nets: compact(nets).into(),
         query: None,
+        disabled: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_lists_survive_refresh_and_do_not_route() {
+        let mut s: Settings = serde_json::from_str(r#"{"profile":null,"lists":[{"name":"old","query":"AS123","nets":["192.0.2.0/24"]}],"apps":[]}"#).unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(s.matches_ip(ip));
+        s.lists[0].disabled = true;
+        let mut replacement = import(&b"192.0.2.1"[..], "updated".into()).unwrap();
+        replacement.query = Some("AS123".into());
+        s.upsert_bgp(replacement);
+        let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(s.lists.len(), 1);
+        assert_eq!(s.lists[0].name, "updated");
+        assert!(!s.has_rules());
+        assert!(!s.matches_ip(ip));
+        assert!(s.networks().is_empty());
+        s.lists.push(import(&b"::1"[..], "local".into()).unwrap());
+        assert_eq!(s.networks().len(), 1);
+        s.lists[0].disabled = false;
+        assert!(s.matches_ip(ip));
+        assert_eq!(s.networks().len(), 2);
+    }
     #[test]
     fn merged_prefixes_preserve_gaps_and_families() {
         let input = "\u{feff}10.0.0.3;10.0.0.0/31,10.0.0.2 # test\r\n10.0.0.2 10.0.0.7/31\n2001:db8::1 2001:db8::";
