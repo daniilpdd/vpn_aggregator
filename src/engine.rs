@@ -150,8 +150,8 @@ impl Plan {
         Session::launch(
             self.warning,
             move || self.activate(),
-            |(filters, adapter)| {
-                ensure!(windows::tunnel_up(), "Адаптер недоступен");
+            |(filters, adapter, _reservation)| {
+                ensure!(windows::tunnel_up(adapter.luid), "Адаптер недоступен");
                 if let Some(f) = filters {
                     f.health()?;
                 }
@@ -160,11 +160,14 @@ impl Plan {
         )
     }
 
-    fn activate(self) -> Result<(Option<wfp::Filters>, nt::Adapter)> {
-        ensure!(
-            !windows::adapter_exists(),
-            "Адаптер VpnAggregator уже существует. Проверьте другие запущенные экземпляры"
-        );
+    fn activate(
+        self,
+    ) -> Result<(
+        Option<wfp::Filters>,
+        nt::Adapter,
+        std::os::windows::io::OwnedHandle,
+    )> {
+        let reservation = windows::reserve_tunnel()?;
         let p = &self.wg.peer;
         let endpoint = (p.address.as_str(), p.port)
             .to_socket_addrs()
@@ -182,8 +185,10 @@ impl Plan {
                 .context("Не удалось применить правила WFP")?;
         adapter.up()?;
         for _ in 0..50 {
-            if windows::tunnel_up() {
-                return Ok((filters, adapter));
+            if windows::tunnel_up(adapter.luid) {
+                // Tuple fields drop in order. Allow the next connection only
+                // after WFP and the current adapter have both been released.
+                return Ok((filters, adapter, reservation));
             }
             thread::sleep(Duration::from_millis(100));
         }
