@@ -28,6 +28,12 @@ struct Peer<'a> {
     persistent_keepalive_interval: u16,
 }
 
+impl WireGuard<'_> {
+    pub fn allowed_ips(&self) -> &[IpNet] {
+        &self.peers[0].allowed_ips
+    }
+}
+
 fn key(value: &str) -> Result<&str> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     ensure!(

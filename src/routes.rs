@@ -18,6 +18,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn has_rules(&self) -> bool {
+        !self.lists.is_empty() || !self.apps.is_empty()
+    }
+
     pub fn networks(&self) -> Vec<IpNet> {
         compact(
             self.lists
