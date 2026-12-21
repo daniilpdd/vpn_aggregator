@@ -57,9 +57,47 @@ enum Event {
     Review(Box<engine::Plan>),
     Message(String),
     Connected(Session),
+    Changed(Profiles, Session),
+    Recovered(Session, String),
     Warning(&'static str),
     Preview(bgp::Download),
     Imported(Profiles, String, bool),
+}
+
+enum Change<T> {
+    Connected(T),
+    Recovered(T, String),
+}
+
+// Both adapters use one global reservation. Close the old session before
+// connecting. On a failed save also close the new one before recovering.
+fn handover<T>(
+    current: Option<T>,
+    connect: impl FnOnce() -> Result<T>,
+    persist: impl FnOnce() -> Result<()>,
+    restore: Option<impl FnOnce() -> Result<T>>,
+) -> Result<Change<T>> {
+    drop(current);
+    let result = connect().and_then(|next| {
+        persist()?;
+        Ok(next)
+    });
+    match result {
+        Ok(next) => Ok(Change::Connected(next)),
+        Err(error) => {
+            if let Some(restore) = restore {
+                let previous = restore().with_context(|| {
+                    format!("Переключение не удалось ({error:#}). Прежний туннель не восстановлен")
+                })?;
+                Ok(Change::Recovered(
+                    previous,
+                    format!("Восстановлен прежний туннель. Ошибка переключения — {error:#}"),
+                ))
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 struct Task {
@@ -107,11 +145,13 @@ struct App {
     settings: Profiles,
     profile_name: String,
     confirm_delete: bool,
+    delete_source: Option<u64>,
     page: usize,
     task: Option<Task>,
     session: Option<Session>,
     last_health_check: Option<Instant>,
     review: Option<Box<engine::Plan>>,
+    switching: Option<usize>,
     note: Option<(String, Color32)>,
     load_failed: bool,
     input: String,
@@ -162,9 +202,14 @@ impl App {
         });
         self.note = None;
         let ctx = ctx.clone();
+        let wake = self.tray.as_ref().map(tray::Tray::completion);
         std::thread::spawn(move || {
-            let _ = tx.send(action());
-            ctx.request_repaint();
+            if tx.send(action()).is_ok() {
+                if let Some(wake) = wake {
+                    wake();
+                }
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -220,16 +265,7 @@ impl App {
                 match r {
                     Ok(Event::Load(s)) => self.settings = s,
                     Ok(Event::Saved(s, message)) => {
-                        if self.settings.name() != s.name() {
-                            self.profile_name.clear();
-                            self.confirm_delete = false;
-                            self.preview = None;
-                            self.query.clear();
-                            self.input.clear();
-                            self.list_name.clear();
-                            self.test_ip.clear();
-                        }
-                        self.settings = s;
+                        self.apply_profiles(s);
                         self.note = Some((message, TEAL));
                         if self.clear_input {
                             self.input.clear();
@@ -248,7 +284,30 @@ impl App {
                             self.note = Some((message, TEAL));
                         }
                     }
-                    Ok(Event::Review(plan)) => self.review = Some(plan),
+                    Ok(Event::Review(plan)) => {
+                        if plan.profile_routes().is_some() {
+                            self.review = Some(plan);
+                            if self.switching.is_some() {
+                                self.reveal();
+                            }
+                        } else {
+                            self.start_plan(ctx, *plan);
+                        }
+                    }
+                    Ok(Event::Changed(profiles, session)) => {
+                        self.apply_profiles(profiles);
+                        self.last_health_check = None;
+                        self.session = Some(session);
+                        self.note =
+                            Some((format!("Выбран профиль «{}».", self.settings.name()), TEAL));
+                    }
+                    Ok(Event::Recovered(session, reason)) => {
+                        self.switching = None;
+                        self.last_health_check = None;
+                        self.session = Some(session);
+                        self.note = Some((reason, RED));
+                        self.reveal();
+                    }
                     Ok(Event::Message(text)) => self.note = Some((text, TEAL)),
                     Ok(Event::Warning(text)) => self.note = Some((text.into(), RED)),
                     Ok(Event::Connected(session)) => {
@@ -256,6 +315,9 @@ impl App {
                         self.session = Some(session);
                     }
                     Err(e) => {
+                        if self.switching.take().is_some() {
+                            self.reveal();
+                        }
                         self.load_failed = loading;
                         self.note = Some((format!("{e:#}"), RED));
                     }
@@ -296,8 +358,73 @@ impl App {
         });
     }
 
+    fn apply_profiles(&mut self, settings: Profiles) {
+        if self.settings.name() != settings.name() {
+            self.profile_name.clear();
+            self.confirm_delete = false;
+            self.preview = None;
+            self.query.clear();
+            self.input.clear();
+            self.list_name.clear();
+            self.test_ip.clear();
+        }
+        self.settings = settings;
+        self.switching = None;
+    }
+
+    fn reveal(&self) {
+        if let Some(tray) = &self.tray {
+            tray.reveal();
+        }
+    }
+
+    fn select_profile(&mut self, ctx: &Context, index: usize) {
+        if self.task.is_some()
+            || self.load_failed
+            || self.review.is_some()
+            || self.delete_source.is_some()
+            || index == self.settings.active
+            || index >= self.settings.items.len()
+        {
+            return;
+        }
+        let mut next = self.settings.clone();
+        let reconnect = self.session.is_some();
+        self.switching = Some(index);
+        self.lifecycle(ctx, "Подготовка профиля", move || {
+            let message = next.select(index)?;
+            if reconnect {
+                let plan = engine::prepare(&next.rules())?.prepare_switch()?;
+                Ok(Event::Review(Box::new(plan)))
+            } else {
+                store::save(&next)?;
+                Ok(Event::Saved(next, message))
+            }
+        });
+    }
+
+    fn start_plan(&mut self, ctx: &Context, plan: engine::Plan) {
+        let Some(index) = self.switching else {
+            self.lifecycle(ctx, "Запуск туннеля", move || {
+                Ok(Event::Connected(plan.connect()?))
+            });
+            return;
+        };
+        let mut next = self.settings.clone();
+        let previous = self.settings.rules();
+        let current = self.session.take();
+        self.lifecycle(ctx, "Переключение туннеля", move || {
+            next.select(index)?;
+            let restore = current.as_ref().map(|session| session.recovery(previous));
+            match handover(current, || plan.connect(), || store::save(&next), restore)? {
+                Change::Connected(session) => Ok(Event::Changed(next, session)),
+                Change::Recovered(session, reason) => Ok(Event::Recovered(session, reason)),
+            }
+        });
+    }
+
     fn run(&mut self, ctx: &Context, activate: bool) {
-        let s = self.settings.items[self.settings.active].rules.clone();
+        let s = self.settings.rules();
         self.lifecycle(
             ctx,
             if activate && s.has_rules() {
@@ -333,6 +460,7 @@ impl App {
         let response = Modal::new(Id::new("profile_routes")).show(ctx, |ui| {
             ui.set_width(440.);
             title(ui, "Подключиться по правилам профиля?");
+            if let Some(index)=self.switching{label(ui,format!("Профиль «{}». До подтверждения действует прежний туннель.",self.settings.items[index].name));}
             label(ui, "Нет активных правил. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs, в том числе адреса из выключенных списков.");
             if let Some(text)=self.review.as_ref().and_then(|p|p.warning){
                 ui.colored_label(RED,text);
@@ -355,10 +483,9 @@ impl App {
         });
         if response.inner {
             let plan = self.review.take().unwrap();
-            self.lifecycle(ctx, "Запуск туннеля", move || {
-                Ok(Event::Connected(plan.connect()?))
-            });
+            self.start_plan(ctx, *plan);
         } else if response.should_close() {
+            self.switching = None;
             self.review = None;
         }
     }
@@ -367,7 +494,7 @@ impl App {
         let mut selected = self.settings.active;
         ui.horizontal(|ui| {
             label(ui, "Профиль");
-            ui.add_enabled_ui(self.session.is_none(), |ui| {
+            ui.add_enabled_ui(self.switching.is_none(), |ui| {
                 ComboBox::from_id_salt("active-profile")
                     .selected_text(self.settings.name())
                     .width((ui.available_width() - 12.).clamp(150., 340.))
@@ -380,7 +507,7 @@ impl App {
             });
         });
         if selected != self.settings.active {
-            self.edit(ui, move |p| p.select(selected));
+            self.select_profile(ui.ctx(), selected);
         }
     }
 
@@ -390,6 +517,7 @@ impl App {
             self.profile_selector(ui);
             let name = self
                 .settings
+                .current()
                 .profile
                 .as_deref()
                 .map(filename)
@@ -399,16 +527,17 @@ impl App {
                 format!(
                     "{}  ·  Списков включено {} из {}  ·  Приложений {}",
                     name,
-                    self.settings.enabled_lists().count(),
-                    self.settings.lists.len(),
-                    self.settings.apps.len()
+                    self.settings.current().enabled.len(),
+                    self.settings.catalog.len(),
+                    self.settings.current().apps.len()
                 ),
             );
             label(
                 ui,
-                "Изменения на вкладках подключения, списков, BGP и приложений сохраняются для выбранного профиля.",
+                "Списки IP и серверы BGP доступны всем профилям. Путь к .conf и приложения сохраняются отдельно.",
             );
         });
+        self.shared_sources(ui, true, false);
         if self.session.is_some() {
             return;
         }
@@ -438,7 +567,7 @@ impl App {
             });
             label(
                 ui,
-                "Новый профиль использует тот же файл WireGuard и пустой набор правил. Копия также сохраняет списки, их переключатели и выбор приложений.",
+                "В новом профиле все источники выключены, файл WireGuard остаётся прежним. Копия сохраняет переключатели и выбор приложений.",
             );
             if self.settings.items.len() > 1 {
                 ui.separator();
@@ -446,7 +575,7 @@ impl App {
                     label(
                         ui,
                         format!(
-                            "Удалить «{}» вместе с его правилами? Файл .conf останется на диске.",
+                            "Удалить профиль «{}»? Общие источники и файл .conf сохранятся.",
                             self.settings.name()
                         ),
                     );
@@ -478,7 +607,7 @@ impl App {
                     if !active
                         && secondary(
                             ui,
-                            if self.settings.profile.is_some() {
+                            if self.settings.current().profile.is_some() {
                                 "Сменить .conf"
                             } else {
                                 "Выбрать .conf"
@@ -489,14 +618,14 @@ impl App {
                             .pick_file()
                     {
                         self.edit(ui, move |s| {
-                            s.profile = Some(path);
+                            s.current_mut().profile = Some(path);
                             Ok("Профиль выбран. Ключи остаются в исходном файле.".into())
                         });
                     }
                 });
             });
             self.profile_selector(ui);
-            if let Some(path) = &self.settings.profile {
+            if let Some(path) = &self.settings.current().profile {
                 limited(ui, ui.available_width(), &path.to_string_lossy());
             } else {
                 label(ui, "Выберите файл .conf с одним сервером WireGuard.");
@@ -512,7 +641,7 @@ impl App {
                         });
                     }
                 } else {
-                    ui.add_enabled_ui(self.settings.profile.is_some(), |ui| {
+                    ui.add_enabled_ui(self.settings.current().profile.is_some(), |ui| {
                         if primary(ui, "Подключить") {
                             self.run(ui.ctx(), true);
                         }
@@ -563,9 +692,13 @@ impl App {
                 (
                     1,
                     "Активные списки IP и сетей",
-                    self.settings.enabled_lists().count(),
+                    self.settings.current().enabled.len(),
                 ),
-                (3, "Выбранные приложения", self.settings.apps.len()),
+                (
+                    3,
+                    "Выбранные приложения",
+                    self.settings.current().apps.len(),
+                ),
             ] {
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -617,8 +750,7 @@ impl App {
                     let reader = BufReader::new(
                         File::open(&path).with_context(|| format!("Не удалось открыть {name}"))?,
                     );
-                    s.lists
-                        .push(routes::import(reader, name.clone()).context(name)?);
+                    s.add_list(routes::import(reader, name.clone()).context(name)?)?;
                 }
                 Ok(format!("Загружено файлов — {count}"))
             });
@@ -663,7 +795,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if primary(ui, "Добавить текст") {
                         let name = if self.list_name.trim().is_empty() {
-                            format!("Список {}", self.settings.lists.len() + 1)
+                            format!("Список {}", self.settings.catalog.len() + 1)
                         } else {
                             self.list_name.trim().to_owned()
                         };
@@ -673,7 +805,7 @@ impl App {
                             let list = routes::import(input.as_bytes(), name)?;
                             let message =
                                 format!("Добавлено сетей после объединения — {}", list.nets.len());
-                            s.lists.push(list);
+                            s.add_list(list)?;
                             Ok(message)
                         });
                     }
@@ -684,80 +816,158 @@ impl App {
             });
         }
         ui.add_space(4.);
-        title(ui, "Сохранённые списки");
-        if self.settings.lists.is_empty() {
+        self.shared_sources(ui, false, false);
+    }
+
+    fn shared_sources(&mut self, ui: &mut Ui, compact: bool, servers_only: bool) {
+        let editable = self.session.is_none();
+        let heading = if servers_only {
+            "Общие BGP-серверы"
+        } else if compact {
+            "Источники профиля"
+        } else {
+            "Общие списки и серверы"
+        };
+        title(ui, heading);
+        label(
+            ui,
+            format!(
+                "Переключатели действуют только в профиле «{}». Обновление меняет сети для всех профилей.",
+                self.settings.name()
+            ),
+        );
+        if !self
+            .settings
+            .catalog
+            .iter()
+            .any(|entry| !servers_only || entry.is_server())
+        {
             label(
                 ui,
-                "Добавьте текст, загрузите файл или найдите сеть по BGP.",
+                if servers_only {
+                    "Сохраните сервер или загрузите маршруты Re:filter."
+                } else {
+                    "Добавьте список IP или источник BGP."
+                },
             );
+            return;
         }
-        for (i, list) in self.settings.lists.clone().into_iter().enumerate() {
-            ui.push_id(i, |ui| {
+        let entries = self.settings.catalog.clone();
+        for entry in entries
+            .into_iter()
+            .filter(|s| !servers_only || s.is_server())
+        {
+            let id = entry.id;
+            let pending = entry.nets.is_empty();
+            ui.push_id(id, |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let mut enabled = !list.disabled;
+                        let mut enabled = self.settings.enabled(id);
+                        let caption = if enabled { "Вкл." } else { "Выкл." };
                         if ui
-                            .add_enabled(
-                                editable,
-                                Checkbox::new(
-                                    &mut enabled,
-                                    if list.disabled {
-                                        "Выкл."
-                                    } else {
-                                        "Вкл."
-                                    },
-                                ),
-                            )
+                            .add_enabled(editable && !pending, Checkbox::new(&mut enabled, caption))
                             .changed()
                         {
-                            self.edit(ui, move |s| {
-                                s.lists[i].disabled = !enabled;
-                                Ok(if enabled {
-                                    "Список включён."
-                                } else {
-                                    "Список выключен."
-                                }
-                                .into())
-                            });
+                            self.edit(ui, move |s| s.toggle(id, enabled));
                         }
-                        let reserved = match (editable, list.query.is_some()) {
-                            (true, true) => 203.,
-                            (true, false) => 90.,
-                            _ => 0.,
-                        };
-                        let width = ui.available_width() - reserved;
-                        limited(ui, width, &list.name);
-                        if editable {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if remove(ui) {
-                                    self.edit(ui, move |s| {
-                                        s.lists.remove(i);
-                                        Ok("Список удалён.".into())
-                                    });
-                                }
-                                if let Some(q) = list.query.clone()
-                                    && secondary(ui, "Обновить")
-                                {
-                                    self.edit(ui, move |s| {
-                                        let result = bgp::download(&q)?;
-                                        let message = format!(
-                                            "Обновлено сетей — {}. {}",
-                                            result.list.nets.len(),
-                                            result.notice.unwrap_or_default()
-                                        );
-                                        s.upsert_bgp(result.list);
-                                        Ok(message)
-                                    });
-                                }
-                            });
-                        }
+                        let refresh = entry.query.is_some() && (!compact || pending) && editable;
+                        let delete = editable && !compact;
+                        let reserve =
+                            if refresh { 117. } else { 0. } + if delete { 90. } else { 0. };
+                        limited(ui, (ui.available_width() - reserve).max(64.), &entry.name);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if delete && remove(ui) {
+                                self.delete_source = Some(id);
+                            }
+                            if refresh
+                                && secondary(
+                                    ui,
+                                    if pending {
+                                        "Загрузить"
+                                    } else {
+                                        "Обновить"
+                                    },
+                                )
+                            {
+                                let query = entry.query.clone().unwrap();
+                                self.preview = None;
+                                self.edit(ui, move |s| {
+                                    let result = bgp::download(&query)?;
+                                    let message = format!(
+                                        "Общий снимок обновлён. Сетей — {}. {}",
+                                        result.list.nets.len(),
+                                        result.notice.unwrap_or_default()
+                                    );
+                                    s.upsert_bgp(result.list)?;
+                                    Ok(message)
+                                });
+                            }
+                        });
                     });
-                    ui.collapsing(
-                        format!("Сети после объединения ({})", list.nets.len()),
-                        |ui| show_nets(ui, &list),
-                    );
+                    if pending {
+                        label(
+                            ui,
+                            "Нет снимка. Первая загрузка включит сервер в текущем профиле.",
+                        );
+                    } else if !compact {
+                        ui.collapsing(
+                            format!("Сети после объединения ({})", entry.nets.len()),
+                            |ui| show_prefixes(ui, &entry.nets),
+                        );
+                    }
+                    if servers_only && let Some(server) = entry.server() {
+                        ui.horizontal_wrapped(|ui| {
+                            label(
+                                ui,
+                                format!(
+                                    "{} · AS{} · локальная AS{}",
+                                    server.address, server.remote, server.local
+                                ),
+                            );
+                            if editable && secondary(ui, "Вставить параметры") {
+                                self.server = ServerFields {
+                                    address: server.address.to_string(),
+                                    remote: server.remote.to_string(),
+                                    local: server.local.to_string(),
+                                };
+                                self.source = Source::Server;
+                                self.preview = None;
+                            }
+                        });
+                    }
                 });
             });
+        }
+    }
+
+    fn confirm_source_removal(&mut self, ctx: &Context) {
+        let Some(id) = self.delete_source else { return };
+        let Some(entry) = self.settings.catalog.iter().find(|s| s.id == id).cloned() else {
+            self.delete_source = None;
+            return;
+        };
+        let count = self
+            .settings
+            .items
+            .iter()
+            .filter(|p| p.enabled.contains(&id))
+            .count();
+        let response=Modal::new(Id::new("remove_shared_source")).show(ctx,|ui|{
+            ui.set_width(420.);
+            title(ui,"Удалить источник из всех профилей?");
+            label(ui,&entry.name);
+            label(ui,format!("Используется в профилях — {count}. Чтобы отключить его только здесь, отмените удаление и снимите флажок."));
+            ui.horizontal(|ui|{
+                if secondary(ui,"Отмена"){ui.close();}
+                if ui.button(RichText::new("Удалить у всех").color(RED)).clicked(){
+                    self.preview=None;
+                    self.edit(ui,move |s|s.delete_source(id));
+                    self.delete_source=None;
+                }
+            });
+        });
+        if response.should_close() {
+            self.delete_source = None;
         }
     }
 
@@ -799,7 +1009,7 @@ impl App {
         );
         let saved = self
             .settings
-            .lists
+            .catalog
             .iter()
             .find(|list| list.query.as_deref() == Some(bgp::REFILTER_ID));
         if let Some(list) = saved {
@@ -809,7 +1019,7 @@ impl App {
                     "{}  ·  {} сетей  ·  {}",
                     list.name,
                     list.nets.len(),
-                    if list.disabled {
+                    if !self.settings.enabled(list.id) {
                         "выключен"
                     } else {
                         "включён"
@@ -869,6 +1079,16 @@ impl App {
                 ) {
                     Ok(server) => self.fetch_source(ui, server.query(), false),
                     Err(e) => self.note = Some((format!("{e:#}"), RED)),
+                }
+            }
+            if secondary(ui, "Сохранить сервер") {
+                match bgp::peer::Peer::from_fields(
+                    &self.server.address,
+                    &self.server.remote,
+                    &self.server.local,
+                ) {
+                    Ok(server) => self.edit(ui, move |s| s.save_server(server)),
+                    Err(err) => self.note = Some((format!("{err:#}"), RED)),
                 }
             }
             if secondary(ui, "Параметры Re:filter") {
@@ -944,7 +1164,7 @@ impl App {
             let list = &result.list;
             let previous = self
                 .settings
-                .lists
+                .catalog
                 .iter()
                 .find(|old| old.query == list.query);
             let mut add = false;
@@ -956,7 +1176,7 @@ impl App {
                         .on_hover_text(reason);
                 }
                 label(ui, format!("Сетей после объединения — {}", list.nets.len()));
-                if previous.is_some_and(|l| l.disabled) {
+                if previous.is_some_and(|l| !l.nets.is_empty() && !self.settings.enabled(l.id)) {
                     label(
                         ui,
                         "Список выключен. После обновления его можно включить на вкладке «Списки IP».",
@@ -972,7 +1192,9 @@ impl App {
                                 "Добавить в списки IP"
                             },
                         );
-                        if self.settings.profile.is_some() && !previous.is_some_and(|l| l.disabled)
+                        if self.settings.current().profile.is_some()
+                            && !previous
+                                .is_some_and(|l| !l.nets.is_empty() && !self.settings.enabled(l.id))
                         {
                             connect = secondary(ui, "Сохранить и подключить VPN");
                         } else {
@@ -987,18 +1209,26 @@ impl App {
                 let mut s = self.settings.clone();
                 self.lifecycle(ui.ctx(), "Сохраняем сети", move || {
                     let message = format!("Сохранено сетей — {}. {}", list.nets.len(), list.name);
-                    s.upsert_bgp(list);
+                    s.upsert_bgp(list)?;
                     store::save(&s)?;
                     Ok(Event::Imported(s, message, connect))
                 });
             }
         }
+        self.shared_sources(ui, false, true);
     }
 
     fn add_exe(&mut self, ui: &Ui, path: PathBuf) {
         self.edit(ui, move |s| {
             let path = path.to_str().context("Некорректный путь к приложению")?;
-            s.add_app(path.to_owned());
+            if !s
+                .current()
+                .apps
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(path))
+            {
+                s.current_mut().apps.push(path.to_owned());
+            }
             Ok("Правило для приложения сохранено.".into())
         });
     }
@@ -1038,12 +1268,12 @@ impl App {
                 ui,
                 "Правило действует для всех процессов с тем же путём к файлу.",
             );
-            for (i, path) in self.settings.apps.clone().iter().enumerate() {
+            for (i, path) in self.settings.current().apps.clone().iter().enumerate() {
                 ui.horizontal(|ui| {
                     limited(ui, ui.available_width() - 90., path);
                     if editable && remove(ui) {
                         self.edit(ui, move |s| {
-                            s.apps.remove(i);
+                            s.current_mut().apps.remove(i);
                             Ok("Приложение удалено.".into())
                         });
                     }
@@ -1070,6 +1300,7 @@ impl App {
                     if !path.to_lowercase().contains(&q)
                         || self
                             .settings
+                            .current()
                             .apps
                             .iter()
                             .any(|p| p.eq_ignore_ascii_case(path))
@@ -1101,11 +1332,14 @@ impl App {
 }
 
 fn show_nets(ui: &mut Ui, list: &List) {
+    show_prefixes(ui, &list.nets);
+}
+fn show_prefixes(ui: &mut Ui, nets: &[ipnet::IpNet]) {
     ScrollArea::vertical()
         .id_salt("nets")
         .max_height(190.)
-        .show_rows(ui, 18., list.nets.len(), |ui, range| {
-            for net in &list.nets[range] {
+        .show_rows(ui, 18., nets.len(), |ui, range| {
+            for net in &nets[range] {
                 ui.monospace(net.to_string());
             }
         });
@@ -1118,6 +1352,9 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
+        if let Some(index) = self.tray.as_ref().and_then(tray::Tray::take_request) {
+            self.select_profile(ctx, index);
+        }
         SidePanel::left("nav")
             .exact_width(212.)
             .resizable(false)
@@ -1193,6 +1430,17 @@ impl eframe::App for App {
                 });
             });
         self.review_routes(ctx);
+        self.confirm_source_removal(ctx);
+        if let Some(tray) = &self.tray {
+            tray.update(
+                &self.settings,
+                self.task.is_some()
+                    || self.load_failed
+                    || self.review.is_some()
+                    || self.delete_source.is_some()
+                    || self.switching.is_some(),
+            );
+        }
     }
 }
 
@@ -1205,7 +1453,7 @@ fn dashboard_actions_only_need_a_profile() {
             let ctx = Context::default();
             theme(&ctx);
             let mut app = App::default();
-            app.settings.profile = selected.then(|| temp.path().join("missing.conf"));
+            app.settings.current_mut().profile = selected.then(|| temp.path().join("missing.conf"));
             let mut frame = |events| {
                 let input = RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 680.))),
@@ -1252,15 +1500,64 @@ fn exit_waits_for_inflight_lifecycle_and_drops_queued_result() {
     app.lifecycle(&ctx, "test", move || {
         std::thread::sleep(Duration::from_millis(20));
         let mut p = Profiles::default();
-        p.lists.push(List {
+        p.add_list(List {
             name: "mock".into(),
             nets: queued,
             disabled: false,
             query: None,
-        });
+        })?;
         Ok(Event::Load(p))
     });
     eframe::App::on_exit(&mut app, None);
     assert!(app.task.is_none() && app.session.is_none());
     assert_eq!(Arc::strong_count(&nets), 1);
+}
+
+#[test]
+fn profile_handover_orders_cleanup_and_recovers_failures() {
+    use std::cell::RefCell;
+    struct Tunnel<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
+    impl Drop for Tunnel<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(self.1);
+        }
+    }
+    for failure in ["none", "start", "save", "restore"] {
+        let log = RefCell::new(Vec::new());
+        let change = handover(
+            Some(Tunnel(&log, "close old")),
+            || {
+                log.borrow_mut().push("start");
+                anyhow::ensure!(!matches!(failure, "start" | "restore"), "start failed");
+                Ok(Tunnel(&log, "close new"))
+            },
+            || {
+                log.borrow_mut().push("save");
+                anyhow::ensure!(failure != "save", "save failed");
+                Ok(())
+            },
+            Some(|| {
+                log.borrow_mut().push("restore");
+                anyhow::ensure!(failure != "restore", "restore failed");
+                Ok(Tunnel(&log, "close restored"))
+            }),
+        );
+        match failure {
+            "none" => {
+                assert!(matches!(change, Ok(Change::Connected(_))));
+                assert_eq!(&*log.borrow(), &["close old", "start", "save"]);
+            }
+            "save" => {
+                assert!(matches!(change, Ok(Change::Recovered(_, _))));
+                assert_eq!(
+                    &*log.borrow(),
+                    &["close old", "start", "save", "close new", "restore"]
+                );
+            }
+            _ => {
+                assert_eq!(change.is_err(), failure == "restore");
+                assert_eq!(&*log.borrow(), &["close old", "start", "restore"]);
+            }
+        }
+    }
 }

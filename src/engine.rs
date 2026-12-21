@@ -15,7 +15,7 @@ use interface::Policy;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
-    net::ToSocketAddrs,
+    net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -65,6 +65,8 @@ fn verified(name: &str, hash: &str) -> Result<PathBuf> {
 }
 
 pub struct Plan {
+    profile_id: [u8; 32],
+    resolved: Option<SocketAddr>,
     wg: WireGuard,
     apps: Vec<String>,
     policy: Policy,
@@ -116,6 +118,8 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         query: None,
     });
     Ok(Plan {
+        profile_id: Sha256::digest(profile.as_bytes()).into(),
+        resolved: None,
         wg,
         apps,
         policy,
@@ -142,6 +146,25 @@ pub fn prepare(settings: &Settings) -> Result<Plan> {
 }
 
 impl Plan {
+    fn endpoint(&self) -> Result<SocketAddr> {
+        let p = &self.wg.peer;
+        (p.address.as_str(), p.port)
+            .to_socket_addrs()
+            .context("Не удалось разрешить Endpoint")?
+            .next()
+            .context("Нет адреса Endpoint")
+    }
+
+    // Validate prerequisites before handing over a live adapter. The ordinary
+    // offline profile check deliberately performs neither of these operations.
+    pub fn prepare_switch(mut self) -> Result<Self> {
+        if !self.apps.is_empty() {
+            driver::check_installed()?;
+        }
+        self.resolved = Some(self.endpoint()?);
+        Ok(self)
+    }
+
     pub fn profile_routes(&self) -> Option<&List> {
         self.profile_routes.as_ref()
     }
@@ -149,6 +172,7 @@ impl Plan {
     pub fn connect(self) -> Result<Session> {
         Session::launch(
             self.warning,
+            self.profile_id,
             move || self.activate(),
             |(filters, adapter, _reservation)| {
                 ensure!(windows::tunnel_up(adapter.luid), "Адаптер недоступен");
@@ -168,12 +192,10 @@ impl Plan {
         std::os::windows::io::OwnedHandle,
     )> {
         let reservation = windows::reserve_tunnel()?;
-        let p = &self.wg.peer;
-        let endpoint = (p.address.as_str(), p.port)
-            .to_socket_addrs()
-            .context("Не удалось разрешить Endpoint")?
-            .next()
-            .context("Нет адреса Endpoint")?;
+        let endpoint = match self.resolved {
+            Some(addr) => addr,
+            None => self.endpoint()?,
+        };
         if !self.apps.is_empty() {
             driver::start()?;
         }
@@ -197,6 +219,7 @@ impl Plan {
 }
 
 pub struct Session {
+    profile_id: [u8; 32],
     pub warning: Option<&'static str>,
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
@@ -204,10 +227,24 @@ pub struct Session {
 }
 
 impl Session {
+    // Keep only the identity of the confirmed file. A changed .conf must not
+    // acquire broader AllowedIPs during automatic recovery.
+    pub fn recovery(&self, previous: Settings) -> impl FnOnce() -> Result<Self> + use<> {
+        let expected = self.profile_id;
+        move || {
+            let plan = prepare(&previous)?;
+            ensure!(
+                plan.profile_id == expected,
+                "Прежний .conf изменился. Подтвердите его вручную."
+            );
+            plan.connect()
+        }
+    }
     // All native handles stay on the worker. Dropping the tuple releases the
     // dynamic filters before the WireGuard adapter, including on early errors.
     fn launch<T: 'static>(
         warning: Option<&'static str>,
+        profile_id: [u8; 32],
         activate: impl FnOnce() -> Result<T> + Send + 'static,
         poll: fn(&T) -> Result<Stats>,
     ) -> Result<Self> {
@@ -253,6 +290,7 @@ impl Session {
                 drop(resources);
             })?;
         let session = Session {
+            profile_id,
             stop,
             worker: Some(worker),
             data,
@@ -312,7 +350,7 @@ mod tests {
                     fail,
                 ))
             };
-            let result = Session::launch(None, open, |(_, _, failed)| {
+            let result = Session::launch(None, [0; 32], open, |(_, _, failed)| {
                 ensure!(!failed, "simulated startup error");
                 Ok(Stats::from_peer(0, 0, 0, 0))
             });
