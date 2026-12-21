@@ -62,7 +62,7 @@ fn existing(access: u32) -> Result<Option<Service>> {
     }
 }
 
-// Only invoked by the explicit installation button. Never install on connect.
+// Only on explicit request from Setup or the UI. Never install on connect.
 pub fn install() -> Result<String> {
     if existing(SERVICE_QUERY_STATUS)?.is_some() {
         return Ok("Драйвер WFP уже установлен.".into());

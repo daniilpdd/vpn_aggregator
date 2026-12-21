@@ -15,6 +15,7 @@ function Assert-FileDigest($File, $Digest) {
 function Get-PinnedFile($Name, $Url, $Digest) {
     $file = Join-Path $cache $Name
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $file) | Out-Null
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $file
     }
     Assert-FileDigest $file $Digest
@@ -33,8 +34,16 @@ foreach ($name in $files.Keys) {
     Get-PinnedFile $name "$root/Setup/Native/x64/$name" $files[$name]
 }
 Get-PinnedFile 'LICENSE-Proton' "$root/LICENSE" '8B1BA204BB69A0ADE2BFCF65EF294A920F6BB361B317DBA43C7EF29D96332B9B'
-cargo build --locked --release
-if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
+# Link the runtime into the distributed executable for clean Windows installations.
+$target = 'x86_64-pc-windows-msvc'
+$previousFlags = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+try {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "$previousFlags -C target-feature=+crt-static"
+    cargo build --locked --release --target $target
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
+} finally {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $previousFlags
+}
 
 foreach ($dir in @($release, $dist)) {
     $wfp = Join-Path $dir 'wfp'
@@ -46,6 +55,21 @@ foreach ($dir in @($release, $dist)) {
 }
 Copy-Item -LiteralPath (Join-Path $cache 'wireguard-nt\LICENSE.txt') -Destination (Join-Path $dist 'LICENSE-WireGuardNT.txt') -Force
 Copy-Item -LiteralPath (Join-Path $cache 'LICENSE-Proton') -Destination (Join-Path $dist 'LICENSE-Proton.txt') -Force
-Copy-Item -LiteralPath (Join-Path $release 'vpn_aggregator.exe') -Destination $dist -Force
+# Include only the pinned sources from the same upstream revision as the driver.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.File]::Create((Join-Path $dist 'ProtonVPN.CalloutDriver-source.zip'))
+try {
+    $zip = [IO.Compression.ZipArchive]::new($archive, [IO.Compression.ZipArchiveMode]::Create)
+    foreach ($line in Get-Content -LiteralPath 'installer/driver-source.sha256') {
+        $digest, $name = $line -split '  ', 2
+        Get-PinnedFile "driver-source/$name" "$root/src/ProtonVPN.CalloutDriver/$name" $digest
+        $file = Join-Path $cache "driver-source/$name"
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, $name) | Out-Null
+    }
+} finally {
+    if ($zip) { $zip.Dispose() }
+    $archive.Dispose()
+}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "target\$target\release\vpn_aggregator.exe") -Destination $dist -Force
 Copy-Item -LiteralPath 'README.md' -Destination $dist -Force
 Write-Host "Built $dist\vpn_aggregator.exe"
