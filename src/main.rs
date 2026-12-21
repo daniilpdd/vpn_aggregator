@@ -228,7 +228,7 @@ impl App {
         let response = Modal::new(Id::new("profile_routes")).show(ctx, |ui| {
             ui.set_width(440.);
             title(ui, "Подключиться по правилам профиля?");
-            label(ui, "Списки и приложения не выбраны. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs.");
+            label(ui, "Нет активных правил. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs, в том числе адреса из выключенных списков.");
             for net in routes.nets.iter().filter(|n| n.prefix_len() == 0) {
                 let warning = if net.addr().is_ipv4() {
                     "Включён весь IPv4-трафик."
@@ -323,11 +323,15 @@ impl App {
                 } else if active {
                     "Используются сети из AllowedIPs профиля WireGuard."
                 } else {
-                    "Добавьте IP или приложение для выборочной маршрутизации. Без правил перед подключением можно подтвердить сети из AllowedIPs профиля."
+                    "Нет активных правил. Включите список, добавьте приложение или подтвердите сети из AllowedIPs при подключении."
                 },
             );
             for (page, name, n) in [
-                (1, "Списки IP и сетей", self.settings.lists.len()),
+                (
+                    1,
+                    "Активные списки IP и сетей",
+                    self.settings.enabled_lists().count(),
+                ),
                 (3, "Выбранные приложения", self.settings.apps.len()),
             ] {
                 ui.separator();
@@ -357,15 +361,7 @@ impl App {
                 );
                 if !self.test_ip.trim().is_empty() {
                     let result = match self.test_ip.trim().parse::<IpAddr>() {
-                        Ok(ip)
-                            if self
-                                .settings
-                                .lists
-                                .iter()
-                                .any(|l| routes::contains(&l.nets, ip)) =>
-                        {
-                            "Через VPN"
-                        }
+                        Ok(ip) if self.settings.matches_ip(ip) => "Через VPN",
                         Ok(_) => "Напрямую, если приложение не выбрано",
                         Err(_) => "Введите IPv4 или IPv6",
                     };
@@ -389,7 +385,7 @@ impl App {
                         File::open(&path).with_context(|| format!("Не удалось открыть {name}"))?,
                     );
                     s.lists
-                        .push(routes::import(reader, name.clone()).context(name)?.into());
+                        .push(routes::import(reader, name.clone()).context(name)?);
                 }
                 Ok(format!("Загружено файлов — {count}"))
             });
@@ -444,7 +440,7 @@ impl App {
                             let list = routes::import(input.as_bytes(), name)?;
                             let message =
                                 format!("Добавлено сетей после объединения — {}", list.nets.len());
-                            s.lists.push(list.into());
+                            s.lists.push(list);
                             Ok(message)
                         });
                     }
@@ -466,7 +462,37 @@ impl App {
             ui.push_id(i, |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let width = ui.available_width() - if editable { 203. } else { 0. };
+                        let mut enabled = !list.disabled;
+                        if ui
+                            .add_enabled(
+                                editable,
+                                Checkbox::new(
+                                    &mut enabled,
+                                    if list.disabled {
+                                        "Выкл."
+                                    } else {
+                                        "Вкл."
+                                    },
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.edit(ui, move |s| {
+                                s.lists[i].disabled = !enabled;
+                                Ok(if enabled {
+                                    "Список включён."
+                                } else {
+                                    "Список выключен."
+                                }
+                                .into())
+                            });
+                        }
+                        let reserved = match (editable, list.query.is_some()) {
+                            (true, true) => 203.,
+                            (true, false) => 90.,
+                            _ => 0.,
+                        };
+                        let width = ui.available_width() - reserved;
                         limited(ui, width, &list.name);
                         if editable {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -480,7 +506,7 @@ impl App {
                                     && secondary(ui, "Обновить")
                                 {
                                     self.edit(ui, move |s| {
-                                        s.lists[i] = bgp::lookup(&q)?.into();
+                                        s.upsert_bgp(bgp::lookup(&q)?);
                                         Ok("Сети BGP обновлены.".into())
                                     });
                                 }
@@ -543,11 +569,7 @@ impl App {
             if add {
                 let list = self.preview.take().unwrap();
                 self.edit(ui, move |s| {
-                    if let Some(old) = s.lists.iter_mut().find(|l| l.query == list.query) {
-                        *old = list.into();
-                    } else {
-                        s.lists.push(list.into());
-                    }
+                    s.upsert_bgp(list);
                     Ok("Сети BGP сохранены в списках IP.".into())
                 });
             }
