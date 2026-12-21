@@ -1,0 +1,414 @@
+//! The eframe window and notification icon share the Win32 UI thread.
+//! No second event loop or pointer into the movable App is needed.
+use crate::profiles::Profiles;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{cell::RefCell, ptr};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+
+const ID: usize = 0x5641;
+const CALLBACK: u32 = WM_APP + 0x711;
+const PROFILE_BASE: usize = 100;
+
+#[derive(Clone, Default)]
+struct Menu {
+    names: Vec<String>,
+    active: usize,
+    busy: bool,
+}
+
+impl Menu {
+    fn selection(&self, command: usize) -> Option<usize> {
+        let index = command.checked_sub(PROFILE_BASE)?;
+        (!self.busy && index != self.active && index < self.names.len()).then_some(index)
+    }
+}
+
+// The subclass and egui update run on the same thread. Never hold a borrow
+// while opening a popup: TrackPopupMenu pumps nested window messages.
+struct State {
+    menu: Menu,
+    request: Option<usize>,
+}
+thread_local! {
+    static STATE:RefCell<Option<State>>=const{RefCell::new(None)};
+}
+
+pub struct Tray(HWND);
+
+impl Tray {
+    pub fn attach(window: &eframe::CreationContext<'_>) -> Option<Self> {
+        let RawWindowHandle::Win32(raw) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = raw.hwnd.get() as HWND;
+        // SAFETY: the live top-level HWND belongs to this thread. The callback
+        // only carries the registered message ID, never a borrowed Rust pointer.
+        unsafe {
+            let restart = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
+            if SetWindowSubclass(hwnd, Some(callback), ID, restart as usize) == 0 {
+                return None;
+            }
+            if !publish(hwnd, NIM_ADD) {
+                RemoveWindowSubclass(hwnd, Some(callback), ID);
+                return None;
+            }
+        }
+        STATE.with_borrow_mut(|slot| {
+            *slot = Some(State {
+                menu: Menu::default(),
+                request: None,
+            })
+        });
+        Some(Self(hwnd))
+    }
+
+    pub fn update(&self, profiles: &Profiles, busy: bool) {
+        STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot {
+                state.menu.active = profiles.active;
+                state.menu.busy = busy;
+                if !state
+                    .menu
+                    .names
+                    .iter()
+                    .eq(profiles.items.iter().map(|p| &p.name))
+                {
+                    state.menu.names = profiles.items.iter().map(|p| p.name.clone()).collect();
+                }
+            }
+        });
+    }
+
+    pub fn take_request(&self) -> Option<usize> {
+        STATE.with_borrow_mut(|slot| slot.as_mut()?.request.take())
+    }
+
+    pub fn reveal(&self) {
+        show(self.0)
+    }
+
+    // A hidden window does not reliably get the redraw requested by eframe.
+    // Wake its native event loop once per completed job, without polling.
+    pub fn completion(&self) -> impl FnOnce() + Send + use<> {
+        let address = self.0 as usize;
+        move || unsafe {
+            let hwnd = address as HWND;
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == std::process::id() && IsWindowVisible(hwnd) == 0 {
+                PostMessageW(hwnd, WM_PAINT, 0, 0);
+            }
+        }
+    }
+
+    pub fn hide(&self) -> bool {
+        hide(self.0)
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        STATE.with_borrow_mut(|slot| *slot = None);
+        unsafe {
+            if RemoveWindowSubclass(self.0, Some(callback), ID) != 0 {
+                remove(self.0);
+            }
+        }
+    }
+}
+
+fn data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ID as u32,
+        ..Default::default()
+    }
+}
+
+fn remove(hwnd: HWND) {
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
+    }
+}
+
+fn publish(hwnd: HWND, op: NOTIFY_ICON_MESSAGE) -> bool {
+    let mut icon = data(hwnd);
+    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    icon.uCallbackMessage = CALLBACK;
+    for (out, ch) in icon.szTip.iter_mut().zip("VPN Aggregator".encode_utf16()) {
+        *out = ch;
+    }
+    // WM_GETICON returns a borrowed icon owned by winit. The fallback is shared.
+    unsafe {
+        icon.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
+        if icon.hIcon.is_null() {
+            icon.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+        }
+        Shell_NotifyIconW(op, &icon) != 0
+    }
+}
+
+fn hide(hwnd: HWND) -> bool {
+    // Never hide the window if Explorer cannot show a way back.
+    if !publish(hwnd, NIM_MODIFY) && !publish(hwnd, NIM_ADD) {
+        return false;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+fn show(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn menu(hwnd: HWND) {
+    let profiles = STATE
+        .with_borrow(|slot| slot.as_ref().map(|s| s.menu.clone()))
+        .unwrap_or_default();
+    unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at) == 0 {
+            return;
+        }
+        let popup = CreatePopupMenu();
+        if popup.is_null() {
+            return;
+        }
+        AppendMenuW(
+            popup,
+            MF_STRING,
+            1,
+            windows_sys::w!("Открыть VPN Aggregator"),
+        );
+        AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
+        if !profiles.names.is_empty() {
+            AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, windows_sys::w!("Профили"));
+            for (i, name) in profiles.names.iter().enumerate() {
+                let mut flags = MF_STRING;
+                if i == profiles.active {
+                    flags |= MF_CHECKED;
+                }
+                if profiles.busy {
+                    flags |= MF_GRAYED;
+                }
+                let name = name.replace('&', "&&");
+                let label = if i < 9 {
+                    format!("&{}   {name}", i + 1)
+                } else {
+                    format!("{}   {name}", i + 1)
+                };
+                let text: Vec<_> = label.encode_utf16().chain([0]).collect();
+                AppendMenuW(popup, flags, PROFILE_BASE + i, text.as_ptr());
+            }
+            AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
+        }
+        AppendMenuW(popup, MF_STRING, 2, windows_sys::w!("Отключить и выйти"));
+        SetForegroundWindow(hwnd);
+        let choice = TrackPopupMenu(
+            popup,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            at.x,
+            at.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(popup);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if let Some(index) = profiles.selection(choice as usize) {
+            let queued = STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut()?;
+                if state.menu.busy || state.menu.names != profiles.names {
+                    return None;
+                }
+                state.request = Some(index);
+                state.menu.busy = true;
+                Some(())
+            });
+            if queued.is_some() {
+                PostMessageW(hwnd, WM_PAINT, 0, 0);
+            }
+        }
+        if choice == 1 || choice == 2 {
+            show(hwnd);
+        }
+        // Let eframe take the same shutdown path as the title-bar close button.
+        if choice == 2 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn callback(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    restart: usize,
+) -> LRESULT {
+    match msg {
+        CALLBACK if w == ID => {
+            match l as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => show(hwnd),
+                WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
+                _ => {}
+            }
+            return 0;
+        }
+        WM_SYSCOMMAND if (w as u32 & 0xfff0) == SC_MINIMIZE && hide(hwnd) => return 0,
+        WM_NCDESTROY => unsafe {
+            remove(hwnd);
+            RemoveWindowSubclass(hwnd, Some(callback), id);
+        },
+        _ if restart != 0
+            && msg as usize == restart
+            && !publish(hwnd, NIM_ADD)
+            && !publish(hwnd, NIM_MODIFY) =>
+        {
+            show(hwnd)
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+pub fn icon() -> eframe::egui::IconData {
+    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0i32..32 {
+        for x in 0i32..32 {
+            let dx = (2 * x - 31).abs();
+            let dy = (2 * y - 31).abs();
+            let offset = 2 * y + dx / 2;
+            let pixel = if (dx - 16).max(0).pow(2) + (dy - 16).max(0).pow(2) > 225 {
+                [0, 0, 0, 0]
+            } else if dx <= 19 && ((26..=32).contains(&offset) || (41..=47).contains(&offset)) {
+                [20, 33, 49, 255]
+            } else {
+                [84, 226, 198, 255]
+            };
+            rgba.extend(pixel);
+        }
+    }
+    eframe::egui::IconData {
+        rgba,
+        width: 32,
+        height: 32,
+    }
+}
+
+#[test]
+#[ignore = "opens an isolated release window with two profiles and no VPN configuration"]
+fn desktop_tray_and_close() {
+    use std::{
+        process::{Child, Command},
+        thread,
+        time::{Duration, Instant},
+    };
+    struct Isolated(Child);
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    #[track_caller]
+    fn until(mut condition: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "Windows event timed out"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("VpnAggregator");
+    std::fs::create_dir(&folder).unwrap();
+    let settings = folder.join("settings.json");
+    let mut profiles = Profiles::default();
+    profiles.create("Home & Office", false).unwrap();
+    profiles.select(0).unwrap();
+    std::fs::write(&settings, serde_json::to_vec(&profiles).unwrap()).unwrap();
+    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/vpn_aggregator.exe");
+    let mut child = Isolated(
+        Command::new(exe)
+            .env("LOCALAPPDATA", dir.path())
+            .spawn()
+            .unwrap(),
+    );
+    // Post only to the window owned by this test process.
+    unsafe {
+        let mut hwnd = ptr::null_mut();
+        until(|| {
+            let mut cursor = ptr::null_mut();
+            loop {
+                cursor = FindWindowExW(
+                    ptr::null_mut(),
+                    cursor,
+                    ptr::null(),
+                    windows_sys::w!("VPN Aggregator"),
+                );
+                if cursor.is_null() {
+                    return false;
+                }
+                let mut pid = 0;
+                GetWindowThreadProcessId(cursor, &mut pid);
+                if pid == child.0.id() && IsWindowVisible(cursor) != 0 {
+                    hwnd = cursor;
+                    return true;
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(450));
+        assert_ne!(
+            PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0),
+            0
+        );
+        until(|| IsWindowVisible(hwnd) == 0);
+        assert!(child.0.try_wait().unwrap().is_none());
+        let ui_thread = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+        for index in [1, 0] {
+            assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_RBUTTONUP as isize), 0);
+            until(|| {
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                GetGUIThreadInfo(ui_thread, &mut info) != 0 && info.hwndMenuOwner == hwnd
+            });
+            // Send the menu mnemonic only to our child, not the current desktop focus.
+            assert_ne!(PostMessageW(hwnd, WM_CHAR, b'1' as usize + index, 1), 0);
+            until(|| {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("Child exited while switching: {status}")
+                }
+                std::fs::read(&settings)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Profiles>(&b).ok())
+                    .is_some_and(|s| s.active == index)
+            });
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
+        until(|| IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0);
+        assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        until(|| child.0.try_wait().unwrap().is_some());
+        assert!(child.0.wait().unwrap().success());
+    }
+}

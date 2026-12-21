@@ -1,0 +1,454 @@
+mod driver;
+mod interface;
+mod nt;
+mod wfp;
+
+use crate::{
+    routes::{List, Settings},
+    stats::Stats,
+    windows,
+    wireguard::{self, WireGuard},
+};
+use anyhow::{Context, Result, ensure};
+pub use driver::install as install_wfp;
+use interface::Policy;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, io,
+    net::{SocketAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+fn win_code(code: u32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32).into())
+    }
+}
+
+fn win_bool(ok: i32) -> Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_hash(file: &Path, expected: &str) -> Result<()> {
+    let bytes = fs::read(file).with_context(|| {
+        format!(
+            "Не удалось открыть {}. Проверьте комплект поставки",
+            file.display()
+        )
+    })?;
+    ensure!(
+        format!("{:X}", Sha256::digest(bytes)) == expected,
+        "Неверная контрольная сумма {}",
+        file.display()
+    );
+    Ok(())
+}
+
+fn verified(name: &str, hash: &str) -> Result<PathBuf> {
+    let exe = env::current_exe()?;
+    let root = exe.parent().context("Нет каталога приложения")?;
+    #[cfg(test)]
+    let root = root.parent().unwrap();
+    let file = root.join(name);
+    verify_hash(&file, hash)?;
+    Ok(file)
+}
+
+pub struct Plan {
+    profile_id: [u8; 32],
+    resolved: Option<SocketAddr>,
+    wg: WireGuard,
+    apps: Vec<String>,
+    policy: Policy,
+    profile_routes: Option<List>,
+    pub warning: Option<&'static str>,
+}
+
+fn warning(policy: &Policy, wg: &WireGuard, apps: bool) -> Option<&'static str> {
+    if !policy.unavailable.is_empty() || (apps && policy.sources.contains(&None)) {
+        return Some(
+            "В Address нет одного из семейств IP. Для него выбранные подключения будут заблокированы.",
+        );
+    }
+    let allowed = &wg.peer.allowed_ips;
+    for (net, _) in &policy.routes {
+        let end = allowed.partition_point(|p| p.addr() <= net.addr());
+        if end == 0 || !allowed[end - 1].contains(net) {
+            return Some(
+                "AllowedIPs покрывает только часть назначений. Вне AllowedIPs пир не передаёт трафик.",
+            );
+        }
+    }
+    None
+}
+
+fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
+    let wg = wireguard::parse(profile)?;
+    let explicit = settings.has_rules();
+    let nets = if explicit {
+        settings.networks()
+    } else {
+        wg.peer.allowed_ips.clone()
+    };
+    let apps = settings.apps.clone();
+    ensure!(
+        !nets.is_empty() || !apps.is_empty(),
+        "Добавьте список или приложение"
+    );
+    let policy = Policy::compile(&wg.address, &nets, !apps.is_empty());
+    ensure!(
+        !policy.routes.is_empty(),
+        "В Address нет семейства IP выбранных сетей. Проверьте профиль и списки."
+    );
+    let warning = warning(&policy, &wg, !apps.is_empty());
+    let profile_routes = (!explicit).then(|| List {
+        name: "AllowedIPs".into(),
+        nets: nets.into(),
+        disabled: false,
+        query: None,
+    });
+    Ok(Plan {
+        profile_id: Sha256::digest(profile.as_bytes()).into(),
+        resolved: None,
+        wg,
+        apps,
+        policy,
+        profile_routes,
+        warning,
+    })
+}
+
+pub fn prepare(settings: &Settings) -> Result<Plan> {
+    let path = settings
+        .profile
+        .as_deref()
+        .context("Выберите .conf WireGuard")?;
+    let profile =
+        Zeroizing::new(fs::read_to_string(path).context("Не удалось прочитать .conf WireGuard")?);
+    let plan = compile(settings, &profile)?;
+    drop(profile);
+    nt::check(&plan.wg)?;
+    if !plan.apps.is_empty() {
+        driver::package()?;
+        wfp::check(&plan.apps)?;
+    }
+    Ok(plan)
+}
+
+impl Plan {
+    fn endpoint(&self) -> Result<SocketAddr> {
+        let p = &self.wg.peer;
+        (p.address.as_str(), p.port)
+            .to_socket_addrs()
+            .context("Не удалось разрешить Endpoint")?
+            .next()
+            .context("Нет адреса Endpoint")
+    }
+
+    // Validate prerequisites before handing over a live adapter. The ordinary
+    // offline profile check deliberately performs neither of these operations.
+    pub fn prepare_switch(mut self) -> Result<Self> {
+        if !self.apps.is_empty() {
+            driver::check_installed()?;
+        }
+        self.resolved = Some(self.endpoint()?);
+        Ok(self)
+    }
+
+    pub fn profile_routes(&self) -> Option<&List> {
+        self.profile_routes.as_ref()
+    }
+
+    pub fn connect(self) -> Result<Session> {
+        Session::launch(
+            self.warning,
+            self.profile_id,
+            move || self.activate(),
+            |(filters, adapter, _reservation)| {
+                ensure!(windows::tunnel_up(adapter.luid), "Адаптер недоступен");
+                if let Some(f) = filters {
+                    f.health()?;
+                }
+                adapter.snapshot()
+            },
+        )
+    }
+
+    fn activate(
+        self,
+    ) -> Result<(
+        Option<wfp::Filters>,
+        nt::Adapter,
+        std::os::windows::io::OwnedHandle,
+    )> {
+        let reservation = windows::reserve_tunnel()?;
+        let endpoint = match self.resolved {
+            Some(addr) => addr,
+            None => self.endpoint()?,
+        };
+        if !self.apps.is_empty() {
+            driver::start()?;
+        }
+        let adapter = nt::Adapter::create(&self.wg, endpoint)?;
+        self.policy
+            .install(adapter.luid, &self.wg.address, self.wg.mtu)?;
+        let filters =
+            wfp::Filters::activate(&self.policy, &self.apps, unsafe { adapter.luid.Value })
+                .context("Не удалось применить правила WFP")?;
+        adapter.up()?;
+        for _ in 0..50 {
+            if windows::tunnel_up(adapter.luid) {
+                // Tuple fields drop in order. Allow the next connection only
+                // after WFP and the current adapter have both been released.
+                return Ok((filters, adapter, reservation));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::bail!("Интерфейс WireGuardNT не поднялся")
+    }
+}
+
+pub struct Session {
+    profile_id: [u8; 32],
+    pub warning: Option<&'static str>,
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+    data: Arc<Mutex<Option<(Instant, Stats)>>>,
+}
+
+impl Session {
+    // Keep only the identity of the confirmed file. A changed .conf must not
+    // acquire broader AllowedIPs during automatic recovery.
+    pub fn recovery(&self, previous: Settings) -> impl FnOnce() -> Result<Self> + use<> {
+        let expected = self.profile_id;
+        move || {
+            let plan = prepare(&previous)?;
+            ensure!(
+                plan.profile_id == expected,
+                "Прежний .conf изменился. Подтвердите его вручную."
+            );
+            plan.connect()
+        }
+    }
+    // All native handles stay on the worker. Dropping the tuple releases the
+    // dynamic filters before the WireGuard adapter, including on early errors.
+    fn launch<T: 'static>(
+        warning: Option<&'static str>,
+        profile_id: [u8; 32],
+        activate: impl FnOnce() -> Result<T> + Send + 'static,
+        poll: fn(&T) -> Result<Stats>,
+    ) -> Result<Self> {
+        let (ready, started) = mpsc::sync_channel(0);
+        let (stop, wait) = mpsc::channel();
+        let data = Arc::new(Mutex::new(None));
+        let shared = data.clone();
+        let worker = thread::Builder::new()
+            .name("WireGuardNT".into())
+            .spawn(move || {
+                let resources = match activate() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                };
+                let mut first = true;
+                loop {
+                    let snapshot = poll(&resources);
+                    match snapshot {
+                        Ok(stats) => *shared.lock().unwrap() = Some((Instant::now(), stats)),
+                        Err(err) => {
+                            if first {
+                                let _ = ready.send(Err(err));
+                            }
+                            break;
+                        }
+                    }
+                    if first {
+                        if ready.send(Ok(())).is_err() {
+                            break;
+                        }
+                        first = false;
+                    }
+                    if !matches!(
+                        wait.recv_timeout(Duration::from_secs(1)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                drop(resources);
+            })?;
+        let session = Session {
+            profile_id,
+            stop,
+            worker: Some(worker),
+            data,
+            warning,
+        };
+        started.recv().context("Запуск WireGuardNT прерван")??;
+        Ok(session)
+    }
+
+    pub fn running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+    pub fn stats(&self) -> Option<Stats> {
+        let (when, stats) = (*self.data.lock().ok()?)?;
+        (self.running() && when.elapsed() < Duration::from_secs(4)).then_some(stats)
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{routes::import, wireguard::SAMPLE};
+
+    #[test]
+    fn shutdown_waits_for_filters_and_adapter_even_on_startup_error() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        static CALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn filters(_: HANDLE) -> u32 {
+            CALLS.lock().unwrap().push("FwpmEngineClose0");
+            0
+        }
+        unsafe extern "system" fn state(_: HANDLE, up: i32) -> i32 {
+            CALLS
+                .lock()
+                .unwrap()
+                .push(if up == 0 { "DOWN" } else { "UP" });
+            // Even when DOWN fails the adapter must still be closed.
+            0
+        }
+        unsafe extern "system" fn close(_: HANDLE) {
+            CALLS.lock().unwrap().push("WireGuardCloseAdapter");
+        }
+        for fail in [false, true] {
+            CALLS.lock().unwrap().clear();
+            let open = move || {
+                Ok((
+                    Some(wfp::Filters::mock(filters)),
+                    nt::mock_handle(state, close),
+                    fail,
+                ))
+            };
+            let result = Session::launch(None, [0; 32], open, |(_, _, failed)| {
+                ensure!(!failed, "simulated startup error");
+                Ok(Stats::from_peer(0, 0, 0, 0))
+            });
+            assert_eq!(result.is_err(), fail);
+            drop(result);
+            assert_eq!(
+                &*CALLS.lock().unwrap(),
+                &["FwpmEngineClose0", "DOWN", "WireGuardCloseAdapter"]
+            );
+        }
+    }
+
+    #[test]
+    fn profile_only_requires_review_and_preserves_allowed_ips() {
+        let mut settings = Settings::default();
+        let mut list = import(&b"192.0.2.0/24"[..], "disabled".into()).unwrap();
+        list.disabled = true;
+        settings.lists.push(list);
+        for allowed in ["0.0.0.0/0, ::/0", "10.3.0.0/16", "fd12::/64"] {
+            let profile = SAMPLE.replace("0.0.0.0/0, ::/0", allowed);
+            let plan = compile(&settings, &profile).unwrap();
+            let preview = plan.profile_routes().unwrap();
+            assert_eq!(preview.nets.as_ref(), plan.wg.peer.allowed_ips);
+            assert_eq!(
+                preview
+                    .nets
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                allowed
+            );
+            assert_eq!(plan.policy.routes.len(), preview.nets.len());
+        }
+    }
+
+    #[test]
+    fn separate_or_rules_and_default_direct() {
+        let mut settings = Settings::default();
+        settings
+            .lists
+            .push(import(&b"192.0.2.0/24"[..], "test".into()).unwrap());
+        let profile = SAMPLE.replace("0.0.0.0/0, ::/0", "10.0.0.0/8");
+        let ip = compile(&settings, &profile).unwrap();
+        assert!(ip.warning.is_some());
+        assert_eq!(ip.policy.routes, [("192.0.2.0/24".parse().unwrap(), 0)]);
+        assert_eq!(
+            ip.wg.peer.allowed_ips,
+            ["10.0.0.0/8".parse::<ipnet::IpNet>().unwrap()]
+        );
+        settings.add_app(r"C:\Test.exe".into());
+        let both = compile(&settings, SAMPLE).unwrap();
+        assert!(both.warning.is_none());
+        assert!(both.profile_routes().is_none());
+        assert_eq!(both.policy.routes[0], ip.policy.routes[0]);
+        assert_eq!(both.policy.routes.len(), 3);
+        settings.lists[0].disabled = true;
+        let apps = compile(&settings, SAMPLE).unwrap();
+        assert!(apps.profile_routes().is_none());
+        assert_eq!(apps.policy.routes.len(), 2);
+        assert!(
+            apps.policy
+                .routes
+                .iter()
+                .all(|(net, metric)| net.prefix_len() == 0 && *metric == 60000)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires packaged native files in target/release"]
+    fn check_binary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = temp.path().join("sample.conf");
+        fs::write(&profile, SAMPLE)?;
+        let mut settings = Settings {
+            profile: Some(profile),
+            ..Default::default()
+        };
+        assert!(prepare(&settings)?.profile_routes().is_some());
+        settings.add_app(env::current_exe()?.to_string_lossy().into_owned());
+        assert!(prepare(&settings)?.profile_routes().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads public HTTPS snapshot, compiles rules without networking changes"]
+    fn live_refilter_config() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.upsert_bgp(crate::bgp::refilter_https()?.list);
+        let plan = compile(&settings, SAMPLE)?;
+        assert!(!plan.policy.routes.is_empty() && plan.profile_routes().is_none());
+        assert!(
+            plan.policy
+                .routes
+                .iter()
+                .all(|(net, metric)| net.prefix_len() > 0 && *metric == 0)
+        );
+        println!("Re:filter: {} prefixes", plan.policy.routes.len());
+        Ok(())
+    }
+}
