@@ -147,63 +147,17 @@ impl Plan {
     }
 
     pub fn connect(self) -> Result<Session> {
-        let warning = self.warning;
-        let (ready, started) = mpsc::sync_channel(0);
-        let (stop, wait) = mpsc::channel();
-        let data = Arc::new(Mutex::new(None));
-        let shared = data.clone();
-        let worker = thread::Builder::new()
-            .name("WireGuardNT".into())
-            .spawn(move || {
-                let (filters, adapter) = match self.activate() {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = ready.send(Err(err));
-                        return;
-                    }
-                };
-                let mut first = true;
-                loop {
-                    let snapshot = adapter.snapshot().and_then(|stats| {
-                        ensure!(windows::tunnel_up(), "Адаптер недоступен");
-                        if let Some(f) = &filters {
-                            f.health()?;
-                        }
-                        Ok(stats)
-                    });
-                    match snapshot {
-                        Ok(stats) => *shared.lock().unwrap() = Some((Instant::now(), stats)),
-                        Err(err) => {
-                            if first {
-                                let _ = ready.send(Err(err));
-                            }
-                            break;
-                        }
-                    }
-                    if first {
-                        if ready.send(Ok(())).is_err() {
-                            break;
-                        }
-                        first = false;
-                    }
-                    if !matches!(
-                        wait.recv_timeout(Duration::from_secs(1)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
-                        break;
-                    }
+        Session::launch(
+            self.warning,
+            move || self.activate(),
+            |(filters, adapter)| {
+                ensure!(windows::tunnel_up(), "Адаптер недоступен");
+                if let Some(f) = filters {
+                    f.health()?;
                 }
-                drop(filters);
-                drop(adapter);
-            })?;
-        let session = Session {
-            stop,
-            worker: Some(worker),
-            data,
-            warning,
-        };
-        started.recv().context("Запуск WireGuardNT прерван")??;
-        Ok(session)
+                adapter.snapshot()
+            },
+        )
     }
 
     fn activate(self) -> Result<(Option<wfp::Filters>, nt::Adapter)> {
@@ -245,6 +199,64 @@ pub struct Session {
 }
 
 impl Session {
+    // All native handles stay on the worker. Dropping the tuple releases the
+    // dynamic filters before the WireGuard adapter, including on early errors.
+    fn launch<T: 'static>(
+        warning: Option<&'static str>,
+        activate: impl FnOnce() -> Result<T> + Send + 'static,
+        poll: fn(&T) -> Result<Stats>,
+    ) -> Result<Self> {
+        let (ready, started) = mpsc::sync_channel(0);
+        let (stop, wait) = mpsc::channel();
+        let data = Arc::new(Mutex::new(None));
+        let shared = data.clone();
+        let worker = thread::Builder::new()
+            .name("WireGuardNT".into())
+            .spawn(move || {
+                let resources = match activate() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                };
+                let mut first = true;
+                loop {
+                    let snapshot = poll(&resources);
+                    match snapshot {
+                        Ok(stats) => *shared.lock().unwrap() = Some((Instant::now(), stats)),
+                        Err(err) => {
+                            if first {
+                                let _ = ready.send(Err(err));
+                            }
+                            break;
+                        }
+                    }
+                    if first {
+                        if ready.send(Ok(())).is_err() {
+                            break;
+                        }
+                        first = false;
+                    }
+                    if !matches!(
+                        wait.recv_timeout(Duration::from_secs(1)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                drop(resources);
+            })?;
+        let session = Session {
+            stop,
+            worker: Some(worker),
+            data,
+            warning,
+        };
+        started.recv().context("Запуск WireGuardNT прерван")??;
+        Ok(session)
+    }
+
     pub fn running(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
@@ -266,6 +278,47 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::{routes::import, wireguard::SAMPLE};
+
+    #[test]
+    fn shutdown_waits_for_filters_and_adapter_even_on_startup_error() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        static CALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn filters(_: HANDLE) -> u32 {
+            CALLS.lock().unwrap().push("FwpmEngineClose0");
+            0
+        }
+        unsafe extern "system" fn state(_: HANDLE, up: i32) -> i32 {
+            CALLS
+                .lock()
+                .unwrap()
+                .push(if up == 0 { "DOWN" } else { "UP" });
+            // Even when DOWN fails the adapter must still be closed.
+            0
+        }
+        unsafe extern "system" fn close(_: HANDLE) {
+            CALLS.lock().unwrap().push("WireGuardCloseAdapter");
+        }
+        for fail in [false, true] {
+            CALLS.lock().unwrap().clear();
+            let open = move || {
+                Ok((
+                    Some(wfp::Filters::mock(filters)),
+                    nt::mock_handle(state, close),
+                    fail,
+                ))
+            };
+            let result = Session::launch(None, open, |(_, _, failed)| {
+                ensure!(!failed, "simulated startup error");
+                Ok(Stats::from_peer(0, 0, 0, 0))
+            });
+            assert_eq!(result.is_err(), fail);
+            drop(result);
+            assert_eq!(
+                &*CALLS.lock().unwrap(),
+                &["FwpmEngineClose0", "DOWN", "WireGuardCloseAdapter"]
+            );
+        }
+    }
 
     #[test]
     fn profile_only_requires_review_and_preserves_allowed_ips() {

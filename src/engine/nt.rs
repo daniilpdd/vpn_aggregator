@@ -184,10 +184,25 @@ pub(super) fn check(wg: &WireGuard) -> Result<()> {
 }
 
 pub(super) struct Adapter {
+    // Drop in declaration order. The DLL must stay loaded through CloseAdapter.
+    handle: AdapterHandle,
     api: Api,
-    handle: HANDLE,
     count: usize,
     pub luid: NET_LUID_LH,
+}
+struct AdapterHandle {
+    raw: HANDLE,
+    set_state: SetState,
+    close: Close,
+}
+
+#[cfg(test)]
+pub(super) fn mock_handle(set_state: SetState, close: Close) -> impl Drop {
+    AdapterHandle {
+        raw: ptr::null_mut(),
+        set_state,
+        close,
+    }
 }
 impl Adapter {
     pub fn create(wg: &WireGuard, addr: SocketAddr) -> Result<Self> {
@@ -203,8 +218,12 @@ impl Adapter {
                     .context("Создание WireGuardNT. Запустите от имени администратора");
             }
             let mut adapter = Self {
+                handle: AdapterHandle {
+                    raw: handle,
+                    set_state: api.set_state,
+                    close: api.close,
+                },
                 api,
-                handle,
                 luid: Default::default(),
                 count: wg.peer.allowed_ips.len(),
             };
@@ -220,18 +239,19 @@ impl Adapter {
     }
 
     pub fn up(&self) -> Result<()> {
-        win_bool(unsafe { (self.api.set_state)(self.handle, 1) }).context("Запуск WireGuardNT")
+        win_bool(unsafe { (self.handle.set_state)(self.handle.raw, 1) })
+            .context("Запуск WireGuardNT")
     }
 
     pub fn snapshot(&self) -> Result<Stats> {
         let mut state = 0;
-        win_bool(unsafe { (self.api.get_state)(self.handle, &mut state) })?;
+        win_bool(unsafe { (self.api.get_state)(self.handle.raw, &mut state) })?;
         ensure!(state == 1, "Адаптер WireGuardNT отключён");
         // GetConfiguration also writes keys. Zero the complete output on every exit.
         let mut buf = Buffer::new(self.count)?;
         let mut len = buf.len();
         win_bool(unsafe {
-            (self.api.get_config)(self.handle, buf.0.as_mut_ptr().cast(), &mut len)
+            (self.api.get_config)(self.handle.raw, buf.0.as_mut_ptr().cast(), &mut len)
         })?;
         ensure!(len == buf.len(), "Настройки WireGuardNT изменились");
         let (interface, p, _) = buf.parts();
@@ -248,12 +268,12 @@ impl Adapter {
     }
 }
 
-impl Drop for Adapter {
+impl Drop for AdapterHandle {
     fn drop(&mut self) {
         // Closing the creator handle deletes our virtual interface and its routes.
         unsafe {
-            (self.api.set_state)(self.handle, 0);
-            (self.api.close)(self.handle);
+            (self.set_state)(self.raw, 0);
+            (self.close)(self.raw);
         }
     }
 }

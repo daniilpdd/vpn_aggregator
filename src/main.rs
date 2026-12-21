@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod profiles;
+use profiles::Profiles;
 mod store;
 mod style;
+mod tray;
 
 use anyhow::{Context as _, Result};
 use eframe::egui::*;
@@ -17,13 +20,14 @@ use style::*;
 use vpn_aggregator::{
     bgp,
     engine::{self, Session},
-    routes::{self, List, Settings},
+    routes::{self, List},
     windows,
 };
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_icon(tray::icon())
             .with_inner_size([960., 680.])
             .with_min_inner_size([810., 560.]),
         renderer: eframe::Renderer::Glow,
@@ -34,7 +38,10 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
-            let mut app = App::default();
+            let mut app = App {
+                tray: tray::Tray::attach(cc),
+                ..Default::default()
+            };
             app.spawn(&cc.egui_ctx, "Загрузка настроек", || {
                 Ok(Event::Load(store::load()?))
             });
@@ -44,23 +51,30 @@ fn main() -> eframe::Result {
 }
 
 enum Event {
-    Load(Settings),
-    Saved(Settings, String),
+    Load(Profiles),
+    Saved(Profiles, String),
     Processes(Vec<String>),
     Review(Box<engine::Plan>),
     Message(String),
     Connected(Session),
     Warning(&'static str),
     Preview(bgp::Download),
-    Imported(Settings, String, bool),
+    Imported(Profiles, String, bool),
 }
 
 struct Task {
+    wait_on_exit: bool,
     label: &'static str,
     rx: mpsc::Receiver<Result<Event>>,
 }
 
-const TABS: [&str; 4] = ["Подключение", "Списки IP", "Сети BGP", "Приложения"];
+const TABS: [&str; 5] = [
+    "Подключение",
+    "Списки IP",
+    "Сети BGP",
+    "Приложения",
+    "Профили",
+];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -89,7 +103,10 @@ impl Default for ServerFields {
 
 #[derive(Default)]
 struct App {
-    settings: Settings,
+    tray: Option<tray::Tray>,
+    settings: Profiles,
+    profile_name: String,
+    confirm_delete: bool,
     page: usize,
     task: Option<Task>,
     session: Option<Session>,
@@ -138,7 +155,11 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.task = Some(Task { label, rx });
+        self.task = Some(Task {
+            label,
+            rx,
+            wait_on_exit: false,
+        });
         self.note = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -147,13 +168,37 @@ impl App {
         });
     }
 
+    fn lifecycle(
+        &mut self,
+        ctx: &Context,
+        label: &'static str,
+        action: impl FnOnce() -> Result<Event> + Send + 'static,
+    ) {
+        if self.task.is_none() {
+            self.spawn(ctx, label, action);
+            self.task.as_mut().unwrap().wait_on_exit = true;
+        }
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.session.take());
+        // A connection may have completed after the last UI poll. Await its
+        // result and drop any new Session before allowing the process to exit.
+        if let Some(task) = self.task.take()
+            && task.wait_on_exit
+        {
+            drop(task.rx.recv());
+        }
+        self.tray = None;
+    }
+
     fn edit(
         &mut self,
         ui: &Ui,
-        change: impl FnOnce(&mut Settings) -> Result<String> + Send + 'static,
+        change: impl FnOnce(&mut Profiles) -> Result<String> + Send + 'static,
     ) {
         let mut next = self.settings.clone();
-        self.spawn(ui.ctx(), "Обработка правил", move || {
+        self.lifecycle(ui.ctx(), "Обработка правил", move || {
             let message = change(&mut next)?;
             store::save(&next)?;
             Ok(Event::Saved(next, message))
@@ -175,6 +220,15 @@ impl App {
                 match r {
                     Ok(Event::Load(s)) => self.settings = s,
                     Ok(Event::Saved(s, message)) => {
+                        if self.settings.name() != s.name() {
+                            self.profile_name.clear();
+                            self.confirm_delete = false;
+                            self.preview = None;
+                            self.query.clear();
+                            self.input.clear();
+                            self.list_name.clear();
+                            self.test_ip.clear();
+                        }
                         self.settings = s;
                         self.note = Some((message, TEAL));
                         if self.clear_input {
@@ -227,6 +281,7 @@ impl App {
 
     fn switch(&mut self, page: usize, ctx: &Context) {
         self.page = page;
+        self.confirm_delete = false;
         if !self.load_failed {
             self.note = None;
         }
@@ -242,8 +297,8 @@ impl App {
     }
 
     fn run(&mut self, ctx: &Context, activate: bool) {
-        let s = self.settings.clone();
-        self.spawn(
+        let s = self.settings.items[self.settings.active].rules.clone();
+        self.lifecycle(
             ctx,
             if activate && s.has_rules() {
                 "Запуск туннеля"
@@ -300,12 +355,118 @@ impl App {
         });
         if response.inner {
             let plan = self.review.take().unwrap();
-            self.spawn(ctx, "Запуск туннеля", move || {
+            self.lifecycle(ctx, "Запуск туннеля", move || {
                 Ok(Event::Connected(plan.connect()?))
             });
         } else if response.should_close() {
             self.review = None;
         }
+    }
+
+    fn profile_selector(&mut self, ui: &mut Ui) {
+        let mut selected = self.settings.active;
+        ui.horizontal(|ui| {
+            label(ui, "Профиль");
+            ui.add_enabled_ui(self.session.is_none(), |ui| {
+                ComboBox::from_id_salt("active-profile")
+                    .selected_text(self.settings.name())
+                    .width((ui.available_width() - 12.).clamp(150., 340.))
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (i, p) in self.settings.items.iter().enumerate() {
+                            ui.selectable_value(&mut selected, i, &p.name);
+                        }
+                    });
+            });
+        });
+        if selected != self.settings.active {
+            self.edit(ui, move |p| p.select(selected));
+        }
+    }
+
+    fn profiles(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            title(ui, "Активный профиль");
+            self.profile_selector(ui);
+            let name = self
+                .settings
+                .profile
+                .as_deref()
+                .map(filename)
+                .unwrap_or_else(|| "Файл .conf не выбран".into());
+            label(
+                ui,
+                format!(
+                    "{}  ·  Списков включено {} из {}  ·  Приложений {}",
+                    name,
+                    self.settings.enabled_lists().count(),
+                    self.settings.lists.len(),
+                    self.settings.apps.len()
+                ),
+            );
+            label(
+                ui,
+                "Изменения на вкладках подключения, списков, BGP и приложений сохраняются для выбранного профиля.",
+            );
+        });
+        if self.session.is_some() {
+            return;
+        }
+        card(ui, |ui| {
+            title(ui, "Настройка профилей");
+            ui.add(
+                TextEdit::singleline(&mut self.profile_name)
+                    .char_limit(48)
+                    .desired_width(355.)
+                    .hint_text("Название, например «Работа»"),
+            );
+            ui.add_enabled_ui(!self.profile_name.trim().is_empty(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "Создать") {
+                        let name = self.profile_name.clone();
+                        self.edit(ui, move |p| p.create(&name, false));
+                    }
+                    if secondary(ui, "Копировать текущий") {
+                        let name = self.profile_name.clone();
+                        self.edit(ui, move |p| p.create(&name, true));
+                    }
+                    if secondary(ui, "Переименовать") {
+                        let name = self.profile_name.clone();
+                        self.edit(ui, move |p| p.rename(&name));
+                    }
+                });
+            });
+            label(
+                ui,
+                "Новый профиль использует тот же файл WireGuard и пустой набор правил. Копия также сохраняет списки, их переключатели и выбор приложений.",
+            );
+            if self.settings.items.len() > 1 {
+                ui.separator();
+                if self.confirm_delete {
+                    label(
+                        ui,
+                        format!(
+                            "Удалить «{}» вместе с его правилами? Файл .conf останется на диске.",
+                            self.settings.name()
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        if secondary(ui, "Отмена") {
+                            self.confirm_delete = false;
+                        }
+                        if ui
+                            .button(RichText::new("Удалить профиль").color(RED))
+                            .clicked()
+                        {
+                            self.confirm_delete = false;
+                            self.edit(ui, Profiles::remove_current);
+                        }
+                    });
+                } else if secondary(ui, "Удалить текущий профиль…") {
+                    self.confirm_delete = true;
+                }
+            }
+        });
     }
 
     fn dashboard(&mut self, ui: &mut Ui) {
@@ -318,7 +479,7 @@ impl App {
                         && secondary(
                             ui,
                             if self.settings.profile.is_some() {
-                                "Сменить профиль"
+                                "Сменить .conf"
                             } else {
                                 "Выбрать .conf"
                             },
@@ -334,6 +495,7 @@ impl App {
                     }
                 });
             });
+            self.profile_selector(ui);
             if let Some(path) = &self.settings.profile {
                 limited(ui, ui.available_width(), &path.to_string_lossy());
             } else {
@@ -344,7 +506,7 @@ impl App {
                 if active {
                     if primary(ui, "Отключить") {
                         let session = self.session.take();
-                        self.spawn(ui.ctx(), "Отключение WireGuardNT", move || {
+                        self.lifecycle(ui.ctx(), "Отключение WireGuardNT", move || {
                             drop(session);
                             Ok(Event::Message("Туннель остановлен.".into()))
                         });
@@ -823,7 +985,7 @@ impl App {
             if add || connect {
                 let list = list.clone();
                 let mut s = self.settings.clone();
-                self.spawn(ui.ctx(), "Сохраняем сети", move || {
+                self.lifecycle(ui.ctx(), "Сохраняем сети", move || {
                     let message = format!("Сохранено сетей — {}. {}", list.nets.len(), list.name);
                     s.upsert_bgp(list);
                     store::save(&s)?;
@@ -851,7 +1013,7 @@ impl App {
                     "Для правил по .exe один раз установите подписанный драйвер ProtonVPN Callout от имени администратора. Для списков IP он не нужен.",
                 );
                 if secondary(ui, "Установить драйвер WFP") {
-                    self.spawn(ui.ctx(), "Установка драйвера WFP", || {
+                    self.lifecycle(ui.ctx(), "Установка драйвера WFP", || {
                         engine::install_wfp().map(Event::Message)
                     });
                 }
@@ -950,6 +1112,10 @@ fn show_nets(ui: &mut Ui, list: &List) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown();
+    }
+
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         SidePanel::left("nav")
@@ -969,6 +1135,15 @@ impl eframe::App for App {
                 });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(7.);
+                    if let Some(tray) = &self.tray
+                        && ui
+                            .button(RichText::new("Свернуть в трей").color(INK))
+                            .clicked()
+                        && !tray.hide()
+                    {
+                        self.note = Some(("Не удалось добавить значок в трей.".into(), RED));
+                    }
+                    ui.add_space(6.);
                     ui.label(
                         RichText::new(concat!("WireGuard   /   v", env!("CARGO_PKG_VERSION")))
                             .size(13.)
@@ -1012,7 +1187,8 @@ impl eframe::App for App {
                             0 => self.dashboard(ui),
                             1 => self.lists(ui),
                             2 => self.bgp(ui),
-                            _ => self.apps(ui),
+                            3 => self.apps(ui),
+                            _ => self.profiles(ui),
                         });
                 });
             });
@@ -1065,4 +1241,26 @@ fn dashboard_actions_only_need_a_profile() {
             assert_eq!(app.task.is_some(), selected, "{caption}");
         }
     }
+}
+#[test]
+fn exit_waits_for_inflight_lifecycle_and_drops_queued_result() {
+    use std::sync::Arc;
+    let ctx = Context::default();
+    let mut app = App::default();
+    let nets: Arc<[ipnet::IpNet]> = vec!["192.0.2.0/24".parse().unwrap()].into();
+    let queued = nets.clone();
+    app.lifecycle(&ctx, "test", move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut p = Profiles::default();
+        p.lists.push(List {
+            name: "mock".into(),
+            nets: queued,
+            disabled: false,
+            query: None,
+        });
+        Ok(Event::Load(p))
+    });
+    eframe::App::on_exit(&mut app, None);
+    assert!(app.task.is_none() && app.session.is_none());
+    assert_eq!(Arc::strong_count(&nets), 1);
 }
