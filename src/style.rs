@@ -231,11 +231,9 @@ fn status_text(active: bool, stats: Option<Stats>) -> &'static str {
     };
     match s.state {
         State::Established => "Подключено",
-        State::Handshake => "Идёт handshake",
-        State::Expired => "Сессия истекла",
-        State::Idle if s.handshake.is_some() => "Сессия завершена",
+        State::Expired => "Handshake устарел",
         State::Idle if s.tx > 0 => "Нет ответа",
-        State::Idle => "Ожидание трафика",
+        State::Idle => "Ожидание handshake",
     }
 }
 
@@ -286,6 +284,6 @@ fn dashboard_status_and_units() {
                 ..s
             })
         ),
-        "Сессия истекла"
+        "Handshake устарел"
     );
 }

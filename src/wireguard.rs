@@ -1,46 +1,35 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
-use serde::Serialize;
 use std::{collections::HashMap, net::IpAddr};
 use zeroize::Zeroizing;
 
-#[derive(Serialize)]
-pub struct WireGuard<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    tag: &'static str,
-    address: Vec<IpNet>,
-    private_key: &'a str,
+type Key = Zeroizing<[u8; 32]>;
+
+pub struct WireGuard {
+    pub address: Vec<IpNet>,
+    pub private_key: Key,
     pub mtu: u16,
-    listen_port: u16,
-    peers: [Peer<'a>; 1],
+    pub listen_port: u16,
+    pub peer: Peer,
 }
 
-#[derive(Serialize)]
-struct Peer<'a> {
-    address: String,
-    port: u16,
-    public_key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pre_shared_key: Option<&'a str>,
-    allowed_ips: Vec<IpNet>,
-    persistent_keepalive_interval: u16,
+pub struct Peer {
+    pub address: String,
+    pub port: u16,
+    pub public_key: Key,
+    pub pre_shared_key: Option<Key>,
+    pub allowed_ips: Vec<IpNet>,
+    pub persistent_keepalive_interval: u16,
 }
 
-impl WireGuard<'_> {
-    pub fn allowed_ips(&self) -> &[IpNet] {
-        &self.peers[0].allowed_ips
-    }
-}
-
-fn key(value: &str) -> Result<&str> {
+fn key(value: &str) -> Result<Key> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     ensure!(
         STANDARD.decode_slice(value, &mut bytes[..]) == Ok(32) && bytes.iter().any(|b| *b != 0),
         "Неверный ключ WireGuard"
     );
-    Ok(value)
+    Ok(bytes)
 }
 
 fn endpoint(input: &str) -> Result<(String, u16)> {
@@ -65,7 +54,7 @@ fn endpoint(input: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-pub fn parse(input: &str) -> Result<WireGuard<'_>> {
+pub fn parse(input: &str) -> Result<WireGuard> {
     let mut section = "";
     let mut fields = HashMap::new();
     let mut addresses = Vec::new();
@@ -133,17 +122,24 @@ pub fn parse(input: &str) -> Result<WireGuard<'_>> {
         !addresses.is_empty() && !allowed.is_empty(),
         "Нужны Address и AllowedIPs"
     );
+    let mut unique = std::collections::HashSet::new();
+    for net in &addresses {
+        let ip = net.addr();
+        ensure!(
+            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback(),
+            "Недопустимый IP интерфейса в Address"
+        );
+        ensure!(unique.insert(ip), "Повтор IP интерфейса в Address");
+    }
     let (address, port) = endpoint(field("endpoint")?)?;
     let mtu = number("mtu", 1408)?;
     ensure!((1280..=65535).contains(&mtu), "MTU должен быть от 1280");
     Ok(WireGuard {
-        kind: "wireguard",
-        tag: "vpn",
         address: addresses,
         mtu,
         listen_port: number("listenport", 0)?,
         private_key: key(field("privatekey")?)?,
-        peers: [Peer {
+        peer: Peer {
             address,
             port,
             public_key: key(field("publickey")?)?,
@@ -157,7 +153,7 @@ pub fn parse(input: &str) -> Result<WireGuard<'_>> {
             } else {
                 number("persistentkeepalive", 0)?
             },
-        }],
+        },
     })
 }
 
@@ -170,9 +166,9 @@ mod tests {
     #[test]
     fn keeps_address_and_endpoint() {
         let wg = parse(SAMPLE).unwrap();
-        assert_eq!(wg.peers[0].address, "2001:db8::1");
+        assert_eq!(wg.peer.address, "2001:db8::1");
         assert_eq!(wg.address[0].to_string(), "10.4.0.7/24");
-        assert_eq!(wg.peers[0].persistent_keepalive_interval, 25);
+        assert_eq!(wg.peer.persistent_keepalive_interval, 25);
     }
     #[test]
     fn strict_profile_without_key_in_errors() {
@@ -181,6 +177,8 @@ mod tests {
             SAMPLE.replace("PrivateKey=", "PrivateKey=secret"),
             SAMPLE.replace("DNS=", "PostUp="),
             SAMPLE.replace(":51820", ":0"),
+            SAMPLE.replace("10.4.0.7/24", "0.0.0.0/0"),
+            SAMPLE.replace("10.4.0.7/24", "fd21::2"),
         ] {
             let error = parse(&input).err().unwrap().to_string();
             assert!(!error.contains("secret"));
