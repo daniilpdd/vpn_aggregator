@@ -18,7 +18,8 @@ try {
     New-Item -ItemType Directory -Force -Path dist | Out-Null
     Copy-Item -LiteralPath $engine,target/release/vpn_aggregator.exe,README.md -Destination dist
     Copy-Item -LiteralPath "$source/LICENSE" -Destination dist/LICENSE-sing-box
-    Copy-Item -LiteralPath "$source/wg-local/LICENSE" -Destination dist/LICENSE-wireguard-go
+    # The Go module cache marks its files read-only, including copied licenses.
+    Copy-Item -LiteralPath "$source/wg-local/LICENSE" -Destination dist/LICENSE-wireguard-go -Force
     Write-Output 'Ready: dist/vpn_aggregator.exe'
 } finally {
     Pop-Location
