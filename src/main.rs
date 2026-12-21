@@ -47,6 +47,7 @@ enum Event {
     Load(Settings),
     Saved(Settings, String),
     Processes(Vec<String>),
+    Review(engine::Plan),
     Connected(Option<Session>),
     Preview(List),
 }
@@ -64,6 +65,7 @@ struct App {
     page: usize,
     task: Option<Task>,
     session: Option<Session>,
+    review: Option<engine::Plan>,
     note: Option<(String, Color32)>,
     load_failed: bool,
     input: String,
@@ -151,6 +153,7 @@ impl App {
                     }
                     Ok(Event::Processes(p)) => self.processes = p,
                     Ok(Event::Preview(list)) => self.preview = Some(list),
+                    Ok(Event::Review(plan)) => self.review = Some(plan),
                     Ok(Event::Connected(session)) => {
                         self.note = Some((
                             if session.is_some() {
@@ -200,13 +203,56 @@ impl App {
         let s = self.settings.clone();
         self.spawn(
             ui.ctx(),
-            if activate {
+            if activate && s.has_rules() {
                 "Запуск туннеля"
             } else {
                 "Проверка конфигурации"
             },
-            move || Ok(Event::Connected(engine::prepare(&s, activate)?)),
+            move || {
+                let plan = engine::prepare(&s)?;
+                if !activate {
+                    Ok(Event::Connected(None))
+                } else if plan.profile_routes().is_some() {
+                    Ok(Event::Review(plan))
+                } else {
+                    Ok(Event::Connected(Some(plan.connect()?)))
+                }
+            },
         );
+    }
+
+    fn review_routes(&mut self, ctx: &Context) {
+        let Some(routes) = self.review.as_ref().and_then(engine::Plan::profile_routes) else {
+            return;
+        };
+        let response = Modal::new(Id::new("profile_routes")).show(ctx, |ui| {
+            ui.set_width(440.);
+            title(ui, "Подключиться по правилам профиля?");
+            label(ui, "Списки и приложения не выбраны. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs.");
+            for net in routes.nets.iter().filter(|n| n.prefix_len() == 0) {
+                let warning = if net.addr().is_ipv4() {
+                    "Включён весь IPv4-трафик."
+                } else {
+                    "Включён весь IPv6-трафик."
+                };
+                ui.colored_label(RED, warning);
+            }
+            show_nets(ui, routes);
+            ui.horizontal(|ui| {
+                if secondary(ui, "Отмена") {
+                    ui.close();
+                }
+                primary(ui, "Подключить по профилю")
+            }).inner
+        });
+        if response.inner {
+            let plan = self.review.take().unwrap();
+            self.spawn(ctx, "Запуск туннеля", move || {
+                Ok(Event::Connected(Some(plan.connect()?)))
+            });
+        } else if response.should_close() {
+            self.review = None;
+        }
     }
 
     fn dashboard(&mut self, ui: &mut Ui) {
@@ -248,9 +294,7 @@ impl App {
                         self.note = Some(("Туннель остановлен.".into(), TEAL));
                     }
                 } else {
-                    let ready = self.settings.profile.is_some()
-                        && (!self.settings.lists.is_empty() || !self.settings.apps.is_empty());
-                    ui.add_enabled_ui(ready, |ui| {
+                    ui.add_enabled_ui(self.settings.profile.is_some(), |ui| {
                         if primary(ui, "Подключить") {
                             self.run(ui, true);
                         }
@@ -274,7 +318,13 @@ impl App {
             title(ui, "Через VPN");
             label(
                 ui,
-                "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую.",
+                if self.settings.has_rules() {
+                    "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую."
+                } else if active {
+                    "Используются сети из AllowedIPs профиля WireGuard."
+                } else {
+                    "Добавьте IP или приложение для выборочной маршрутизации. Без правил перед подключением можно подтвердить сети из AllowedIPs профиля."
+                },
             );
             for (page, name, n) in [
                 (1, "Списки IP и сетей", self.settings.lists.len()),
@@ -292,6 +342,9 @@ impl App {
                 });
             }
         });
+        if !self.settings.has_rules() {
+            return;
+        }
         ui.add_space(4.);
         card(ui, |ui| {
             title(ui, "Проверка IP по спискам");
@@ -624,7 +677,7 @@ impl eframe::App for App {
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(7.);
                     ui.label(
-                        RichText::new("WireGuard   /   v0.1.0")
+                        RichText::new(concat!("WireGuard   /   v", env!("CARGO_PKG_VERSION")))
                             .size(13.)
                             .color(Color32::from_rgb(146, 168, 190)),
                     );
@@ -666,5 +719,53 @@ impl eframe::App for App {
                         });
                 });
             });
+        self.review_routes(ctx);
+    }
+}
+
+#[test]
+fn dashboard_actions_only_need_a_profile() {
+    // Click the rendered buttons using a missing test file so no tunnel can start.
+    let temp = tempfile::tempdir().unwrap();
+    for selected in [false, true] {
+        for caption in ["Подключить", "Проверить"] {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut app = App::default();
+            app.settings.profile = selected.then(|| temp.path().join("missing.conf"));
+            let mut frame = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 680.))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
+                })
+            };
+            let output = frame(vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == caption => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                frame(vec![
+                    eframe::egui::Event::PointerMoved(pos),
+                    eframe::egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert_eq!(app.task.is_some(), selected, "{caption}");
+        }
     }
 }

@@ -1,4 +1,7 @@
-use crate::{routes::Settings, windows, wireguard};
+use crate::{
+    routes::{List, Settings},
+    windows, wireguard,
+};
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use serde::Serialize;
@@ -59,9 +62,18 @@ fn path_pattern(path: &str) -> String {
     pattern
 }
 
-fn compile(settings: &Settings, profile: &str) -> Result<Zeroizing<Vec<u8>>> {
+pub struct Plan {
+    config: Zeroizing<Vec<u8>>,
+    profile_routes: Option<List>,
+}
+
+fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
     let wg = wireguard::parse(profile)?;
-    let nets = settings.networks();
+    let nets = if settings.has_rules() {
+        settings.networks()
+    } else {
+        wg.allowed_ips().to_vec()
+    };
     ensure!(
         !nets.is_empty() || !settings.apps.is_empty(),
         "Добавьте хотя бы один список или приложение"
@@ -109,7 +121,16 @@ fn compile(settings: &Settings, profile: &str) -> Result<Zeroizing<Vec<u8>>> {
             fallback: "direct",
         },
     };
-    Ok(Zeroizing::new(serde_json::to_vec(&config)?))
+    let config = Zeroizing::new(serde_json::to_vec(&config)?);
+    let profile_routes = (!settings.has_rules()).then_some(List {
+        name: "AllowedIPs".into(),
+        nets,
+        query: None,
+    });
+    Ok(Plan {
+        config,
+        profile_routes,
+    })
 }
 
 fn binary() -> Result<PathBuf> {
@@ -163,42 +184,51 @@ impl Drop for Session {
     }
 }
 
-pub fn prepare(settings: &Settings, activate: bool) -> Result<Option<Session>> {
+pub fn prepare(settings: &Settings) -> Result<Plan> {
     let path = settings
         .profile
         .as_deref()
         .context("Выберите .conf WireGuard")?;
     let profile =
         Zeroizing::new(fs::read_to_string(path).context("Не удалось прочитать .conf WireGuard")?);
-    let config = compile(settings, &profile)?;
+    let plan = compile(settings, &profile)?;
     let exe = binary()?;
-    let mut check = Session::launch(&exe, "check", &config)?;
+    let mut check = Session::launch(&exe, "check", &plan.config)?;
     ensure!(
         check.child.wait()?.success(),
         "sing-box отклонил профиль или правила"
     );
-    if !activate {
-        return Ok(None);
+    Ok(plan)
+}
+
+impl Plan {
+    pub fn profile_routes(&self) -> Option<&List> {
+        self.profile_routes.as_ref()
     }
-    ensure!(
-        !windows::tunnel_up(),
-        "Интерфейс VpnAggregator уже используется"
-    );
-    let mut session = Session::launch(&exe, "run", &config)?;
-    let start = std::time::Instant::now();
-    loop {
-        std::thread::sleep(Duration::from_millis(150));
+
+    // Start the exact configuration the user reviewed, even if the file changed.
+    pub fn connect(self) -> Result<Session> {
+        let exe = binary()?;
         ensure!(
-            session.running()?,
-            "Не удалось запустить туннель. Проверьте права администратора и Endpoint"
+            !windows::tunnel_up(),
+            "Интерфейс VpnAggregator уже используется"
         );
-        if windows::tunnel_up() {
-            return Ok(Some(session));
+        let mut session = Session::launch(&exe, "run", &self.config)?;
+        let start = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(150));
+            ensure!(
+                session.running()?,
+                "Не удалось запустить туннель. Проверьте права администратора и Endpoint"
+            );
+            if windows::tunnel_up() {
+                return Ok(session);
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "Windows не активировала интерфейс за 30 с"
+            );
         }
-        ensure!(
-            start.elapsed() < Duration::from_secs(30),
-            "Windows не активировала интерфейс за 30 с"
-        );
     }
 }
 
@@ -217,10 +247,10 @@ mod tests {
     #[test]
     fn separate_or_rules_and_default_direct() {
         let mut s = settings();
-        let small: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        let small: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap().config).unwrap();
         assert_eq!(small["inbounds"][0]["route_address"][0], "192.0.2.0/24");
         s.add_app(r"C:\Tools (x64)\my.app.exe".into());
-        let v: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        let v: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap().config).unwrap();
         assert_eq!(v["route"]["rules"][0]["ip_cidr"][0], "192.0.2.0/24");
         assert_eq!(
             v["route"]["rules"][1]["process_path_regex"][0],
@@ -229,14 +259,34 @@ mod tests {
         assert_eq!(v["route"]["final"], "direct");
         assert!(v["inbounds"][0].get("route_address").is_none());
         s.lists.clear();
-        let v: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        let plan = compile(&s, SAMPLE).unwrap();
+        assert!(plan.profile_routes().is_none());
+        let v: Value = serde_json::from_slice(&plan.config).unwrap();
         assert_eq!(v["route"]["rules"].as_array().unwrap().len(), 1);
-        assert!(compile(&Settings::default(), SAMPLE).is_err());
+        assert!(v["route"]["rules"][0].get("ip_cidr").is_none());
+    }
+    #[test]
+    fn profile_only_uses_exact_allowed_ips_and_requires_review() {
+        let s = Settings::default();
+        for allowed in ["0.0.0.0/0, ::/0", "10.3.0.0/16", "fd12::/64"] {
+            let profile = SAMPLE.replace("0.0.0.0/0, ::/0", allowed);
+            let plan = compile(&s, &profile).unwrap();
+            let preview = plan.profile_routes().unwrap();
+            let v: Value = serde_json::from_slice(&plan.config).unwrap();
+            let expected = json!(allowed.split(", ").collect::<Vec<_>>());
+            assert_eq!(json!(preview.nets), expected);
+            assert_eq!(v["route"]["rules"][0]["ip_cidr"], expected);
+            assert_eq!(v["inbounds"][0]["route_address"], expected);
+            assert_eq!(v["route"]["final"], "direct");
+        }
+        assert!(!s.has_rules());
+        assert!(compile(&s, "").is_err());
     }
     #[test]
     fn never_expand_peer_permissions() {
         let profile = SAMPLE.replace("0.0.0.0/0, ::/0", "10.0.0.0/8");
-        let v: Value = serde_json::from_slice(&compile(&settings(), &profile).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_slice(&compile(&settings(), &profile).unwrap().config).unwrap();
         assert_eq!(
             v["endpoints"][0]["peers"][0]["allowed_ips"],
             json!(["10.0.0.0/8"])
@@ -246,13 +296,17 @@ mod tests {
     #[ignore = "requires target/release/sing-box.exe"]
     fn check_binary() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sing-box.exe");
-        let mut s = settings();
+        let mut s = Settings::default();
         for host in ["[2001:db8::1]", "vpn.example.org", "192.0.2.100"] {
             let profile = SAMPLE.replace("[2001:db8::1]", host);
-            let config = compile(&s, &profile).unwrap();
+            let config = compile(&s, &profile).unwrap().config;
             let mut session = Session::launch(&path, "check", &config).unwrap();
             assert!(session.child.wait().unwrap().success());
-            s.add_app(r"C:\Program Files (x86)\Browser\app.exe".into());
+            if s.has_rules() {
+                s.add_app(r"C:\Program Files (x86)\Browser\app.exe".into());
+            } else {
+                s = settings();
+            }
         }
     }
 
@@ -270,9 +324,11 @@ mod tests {
         let profile = SAMPLE
             .replace("[2001:db8::1]:51820", &peer.local_addr()?.to_string())
             .replace("PersistentKeepalive=25", "PersistentKeepalive=0");
-        for mode in ["direct", "ip", "process"] {
+        for mode in ["direct", "ip", "process", "profile"] {
             let mut s = settings();
-            if mode == "ip" {
+            if mode == "profile" {
+                s = Settings::default();
+            } else if mode == "ip" {
                 s.lists = vec![import(&b"127.0.0.1"[..], "local".into())?.into()];
             } else if mode == "process" {
                 s.add_app(std::env::current_exe()?.to_string_lossy().into_owned());
@@ -280,7 +336,7 @@ mod tests {
             let sink = TcpListener::bind("127.0.0.1:0")?;
             sink.set_nonblocking(true)?;
             let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-            let mut v: Value = serde_json::from_slice(&compile(&s, &profile)?)?;
+            let mut v: Value = serde_json::from_slice(&compile(&s, &profile)?.config)?;
             // Replace only the capture mechanism. Both routes end on localhost.
             v["inbounds"] = json!([{"type":"direct","tag":"capture","listen":"127.0.0.1",
                 "listen_port":port,"network":"tcp","override_address":"127.0.0.1",
