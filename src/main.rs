@@ -25,6 +25,9 @@ use vpn_aggregator::{
 };
 
 fn main() -> eframe::Result {
+    if std::env::args_os().skip(1).eq(["--install-wfp"]) {
+        std::process::exit(install_driver_from_setup());
+    }
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_icon(tray::icon())
@@ -48,6 +51,36 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+// Only the opt-in action on the last page of Setup uses this mode.
+// Avoid opening the UI or accessing the elevated account's profiles.
+fn install_driver_from_setup() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_ICONINFORMATION, MessageBoxW,
+    };
+
+    let (message, icon, code) = match engine::install_wfp() {
+        Ok(message) => (message, MB_ICONINFORMATION, 0),
+        Err(error) => (
+            format!(
+                "Не удалось установить ProtonVPN Callout.\n{error:#}\n\nПовторить установку можно на вкладке «Приложения»."
+            ),
+            MB_ICONERROR,
+            1,
+        ),
+    };
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // SAFETY: both UTF-16 strings remain valid until the dialog closes.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            windows_sys::w!("VPN Aggregator — драйвер WFP"),
+            icon,
+        );
+    }
+    code
 }
 
 enum Event {
