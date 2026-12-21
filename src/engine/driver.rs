@@ -83,9 +83,17 @@ pub fn install() -> Result<String> {
     Ok("Драйвер WFP установлен. Можно подключаться.".into())
 }
 
+fn required_service() -> Result<Service> {
+    existing(SERVICE_QUERY_STATUS | SERVICE_START)?
+        .context("Откройте «Приложения» и установите драйвер WFP от имени администратора")
+}
+
+pub(super) fn check_installed() -> Result<()> {
+    required_service().map(drop)
+}
+
 pub(super) fn start() -> Result<()> {
-    let service = existing(SERVICE_QUERY_STATUS | SERVICE_START)?
-        .context("Откройте «Приложения» и установите драйвер WFP от имени администратора")?;
+    let service = required_service()?;
     // This demand-start kernel service may be shared. Never stop or remove it.
     if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
         let err = io::Error::last_os_error();

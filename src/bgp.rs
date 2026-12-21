@@ -143,23 +143,36 @@ impl peer::Peer {
     pub fn query(&self) -> String {
         format!("bgp|{}|{}|{}", self.address, self.remote, self.local)
     }
+
+    pub fn from_query(query: &str) -> Result<Self> {
+        let fields = query
+            .strip_prefix("bgp|")
+            .context("Нужен адрес BGP-сервера")?;
+        let mut parts = fields.split('|');
+        let (Some(address), Some(remote), Some(local), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            anyhow::bail!("Проверьте параметры сервера BGP")
+        };
+        Self::from_fields(address, remote, local)
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "BGP · {} · AS{} · локальная AS{}",
+            self.address, self.remote, self.local
+        )
+    }
 }
 
 pub fn download(input: &str) -> Result<Download> {
     if is_refilter(input) {
         return refilter_with(|| peer::REFILTER.snapshot(), github);
     }
-    if let Some(fields) = input.strip_prefix("bgp|") {
-        let fields = fields.split('|').collect::<Vec<_>>();
-        ensure!(fields.len() == 3, "Проверьте параметры сервера BGP");
-        let server = peer::Peer::from_fields(fields[0], fields[1], fields[2])?;
+    if input.starts_with("bgp|") {
+        let server = peer::Peer::from_query(input)?;
         let nets = checked(server.snapshot()?)?;
-        return Ok(downloaded(
-            format!("BGP · {} · AS{}", server.address, server.remote),
-            server.query(),
-            nets,
-            None,
-        ));
+        return Ok(downloaded(server.label(), server.query(), nets, None));
     }
     Ok(Download {
         list: lookup(input)?,
