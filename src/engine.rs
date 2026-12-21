@@ -66,7 +66,7 @@ fn compile(settings: &Settings, profile: &str) -> Result<Zeroizing<Vec<u8>>> {
         !nets.is_empty() || !settings.apps.is_empty(),
         "Добавьте хотя бы один список или приложение"
     );
-    let mut tun = json!({"type":"tun","tag":"capture","interface_name":"VpnAggregator",
+    let mut tun = json!({"type":"tun","tag":"capture","interface_name":windows::TUN_NAME,
         "address":["172.29.254.1/30","fd8a:9a1f:2c3b::1/126"],"auto_route":true,"stack":"system",
         "mtu":wg.mtu, "dns_mode":"disabled"});
     let mut rules = Vec::new();
@@ -74,6 +74,11 @@ fn compile(settings: &Settings, profile: &str) -> Result<Zeroizing<Vec<u8>>> {
         if settings.apps.is_empty() && nets.len() <= SMALL_TABLE {
             // Leave unrelated traffic in the Windows network stack.
             tun["route_address"] = json!(nets);
+            if nets.iter().all(|n| n.addr().is_ipv4()) {
+                tun["address"] = json!(["172.29.254.1/30"]);
+            } else if nets.iter().all(|n| n.addr().is_ipv6()) {
+                tun["address"] = json!(["fd8a:9a1f:2c3b::1/126"]);
+            }
         }
         rules.push(Rule {
             ip_cidr: Some(&nets),
@@ -175,13 +180,26 @@ pub fn prepare(settings: &Settings, activate: bool) -> Result<Option<Session>> {
     if !activate {
         return Ok(None);
     }
-    let mut session = Session::launch(&exe, "run", &config)?;
-    std::thread::sleep(Duration::from_millis(900));
     ensure!(
-        session.running()?,
-        "Не удалось запустить туннель. Проверьте права администратора и Endpoint"
+        !windows::tunnel_up(),
+        "Интерфейс VpnAggregator уже используется"
     );
-    Ok(Some(session))
+    let mut session = Session::launch(&exe, "run", &config)?;
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(150));
+        ensure!(
+            session.running()?,
+            "Не удалось запустить туннель. Проверьте права администратора и Endpoint"
+        );
+        if windows::tunnel_up() {
+            return Ok(Some(session));
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(30),
+            "Windows не активировала интерфейс за 30 с"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -236,5 +254,79 @@ mod tests {
             assert!(session.child.wait().unwrap().success());
             s.add_app(r"C:\Program Files (x86)\Browser\app.exe".into());
         }
+    }
+
+    #[test]
+    #[ignore = "uses sing-box and loopback sockets, without TUN or system route changes"]
+    fn loopback_routes() -> Result<()> {
+        use std::{
+            io::Read,
+            net::{TcpListener, TcpStream, UdpSocket},
+            time::Instant,
+        };
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sing-box.exe");
+        let peer = UdpSocket::bind("127.0.0.1:0")?;
+        peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let profile = SAMPLE
+            .replace("[2001:db8::1]:51820", &peer.local_addr()?.to_string())
+            .replace("PersistentKeepalive=25", "PersistentKeepalive=0");
+        for mode in ["direct", "ip", "process"] {
+            let mut s = settings();
+            if mode == "ip" {
+                s.lists = vec![import(&b"127.0.0.1"[..], "local".into())?.into()];
+            } else if mode == "process" {
+                s.add_app(std::env::current_exe()?.to_string_lossy().into_owned());
+            }
+            let sink = TcpListener::bind("127.0.0.1:0")?;
+            sink.set_nonblocking(true)?;
+            let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+            let mut v: Value = serde_json::from_slice(&compile(&s, &profile)?)?;
+            // Replace only the capture mechanism. Both routes end on localhost.
+            v["inbounds"] = json!([{"type":"direct","tag":"capture","listen":"127.0.0.1",
+                "listen_port":port,"network":"tcp","override_address":"127.0.0.1",
+                "override_port":sink.local_addr()?.port()}]);
+            v["route"]["auto_detect_interface"] = json!(false);
+            let mut session = Session::launch(&exe, "run", &serde_json::to_vec(&v)?)?;
+            let start = Instant::now();
+            let mut client = loop {
+                if let Ok(stream) = TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], port).into(),
+                    Duration::from_millis(100),
+                ) {
+                    break stream;
+                }
+                ensure!(
+                    session.running()? && start.elapsed() < Duration::from_secs(5),
+                    "Не удалось запустить локальный стенд"
+                );
+            };
+            client.write_all(b"test")?;
+            if mode == "direct" {
+                let mut stream = loop {
+                    if let Ok((stream, _)) = sink.accept() {
+                        break stream;
+                    }
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(6),
+                        "Direct connection missing"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut bytes = [0u8; 4];
+                stream.read_exact(&mut bytes)?;
+                assert_eq!(&bytes, b"test");
+            } else {
+                let mut packet = [0u8; 256];
+                let n = peer
+                    .recv(&mut packet)
+                    .with_context(|| format!("{mode} rule did not initiate WireGuard"))?;
+                assert_eq!(n, 148);
+                assert_eq!(packet[..4], [1, 0, 0, 0]);
+                assert!(sink.accept().is_err());
+            }
+            println!("{mode}: OK");
+        }
+        Ok(())
     }
 }

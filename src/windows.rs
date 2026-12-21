@@ -7,8 +7,25 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
+    NetworkManagement::{
+        IpHelper::{ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2},
+        Ndis::IfOperStatusUp,
+    },
     System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
 };
+
+pub const TUN_NAME: &str = "VpnAggregator";
+
+pub fn tunnel_up() -> bool {
+    let name: Vec<_> = TUN_NAME.encode_utf16().chain([0]).collect();
+    let mut row = MIB_IF_ROW2::default();
+    // SAFETY: name is NUL-terminated, both pointers stay valid for each call.
+    unsafe {
+        ConvertInterfaceAliasToLuid(name.as_ptr(), &mut row.InterfaceLuid) == 0
+            && GetIfEntry2(&mut row) == 0
+            && row.OperStatus == IfOperStatusUp
+    }
+}
 
 pub fn processes() -> Result<Vec<String>> {
     let mut paths = Vec::new();
