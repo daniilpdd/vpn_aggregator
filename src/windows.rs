@@ -1,9 +1,7 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    process::Child,
-    ptr,
 };
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
@@ -11,7 +9,7 @@ use windows_sys::Win32::{
         IpHelper::{ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2},
         Ndis::IfOperStatusUp,
     },
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+    System::{Diagnostics::ToolHelp::*, Threading::*},
 };
 
 pub const TUN_NAME: &str = "VpnAggregator";
@@ -63,31 +61,9 @@ pub fn processes() -> Result<Vec<String>> {
     Ok(paths)
 }
 
-pub fn bind_lifetime(child: &Child) -> Result<OwnedHandle> {
-    // SAFETY: only the returned owner retains the job handle. The child is
-    // blocked on its stdin until assignment succeeds.
-    unsafe {
-        let raw = CreateJobObjectW(ptr::null(), ptr::null());
-        ensure!(
-            !raw.is_null(),
-            "CreateJobObject: {}",
-            io::Error::last_os_error()
-        );
-        let job = OwnedHandle::from_raw_handle(raw);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(
-            raw,
-            JobObjectExtendedLimitInformation,
-            ptr::from_ref(&info).cast(),
-            size_of_val(&info) as u32,
-        ) == 0
-            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(job)
-    }
+pub fn adapter_exists() -> bool {
+    let name: Vec<_> = TUN_NAME.encode_utf16().chain([0]).collect();
+    unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut Default::default()) == 0 }
 }
 
 #[test]

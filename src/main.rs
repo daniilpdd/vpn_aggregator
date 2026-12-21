@@ -47,8 +47,10 @@ enum Event {
     Load(Settings),
     Saved(Settings, String),
     Processes(Vec<String>),
-    Review(engine::Plan),
-    Connected(Option<Session>),
+    Review(Box<engine::Plan>),
+    Message(String),
+    Connected(Session),
+    Warning(&'static str),
     Preview(bgp::Download),
     Imported(Settings, String, bool),
 }
@@ -92,7 +94,7 @@ struct App {
     task: Option<Task>,
     session: Option<Session>,
     last_health_check: Option<Instant>,
-    review: Option<engine::Plan>,
+    review: Option<Box<engine::Plan>>,
     note: Option<(String, Color32)>,
     load_failed: bool,
     input: String,
@@ -193,12 +195,11 @@ impl App {
                         }
                     }
                     Ok(Event::Review(plan)) => self.review = Some(plan),
+                    Ok(Event::Message(text)) => self.note = Some((text, TEAL)),
+                    Ok(Event::Warning(text)) => self.note = Some((text.into(), RED)),
                     Ok(Event::Connected(session)) => {
-                        self.note = session
-                            .is_none()
-                            .then(|| ("Профиль и правила прошли проверку sing-box.".into(), TEAL));
                         self.last_health_check = None;
-                        self.session = session;
+                        self.session = Some(session);
                     }
                     Err(e) => {
                         self.load_failed = loading;
@@ -217,7 +218,7 @@ impl App {
                 return;
             }
             self.last_health_check = Some(Instant::now());
-            if !matches!(session.running(), Ok(true)) || !windows::tunnel_up() {
+            if !session.running() {
                 self.session = None;
                 self.note = Some(("Туннель остановился. VPN больше не активен.".into(), RED));
             }
@@ -252,24 +253,35 @@ impl App {
             move || {
                 let plan = engine::prepare(&s)?;
                 if !activate {
-                    Ok(Event::Connected(None))
+                    Ok(if let Some(warning) = plan.warning {
+                        Event::Warning(warning)
+                    } else {
+                        Event::Message("Профиль и правила проверены. Туннель не запускался.".into())
+                    })
                 } else if plan.profile_routes().is_some() {
-                    Ok(Event::Review(plan))
+                    Ok(Event::Review(Box::new(plan)))
                 } else {
-                    Ok(Event::Connected(Some(plan.connect()?)))
+                    Ok(Event::Connected(plan.connect()?))
                 }
             },
         );
     }
 
     fn review_routes(&mut self, ctx: &Context) {
-        let Some(routes) = self.review.as_ref().and_then(engine::Plan::profile_routes) else {
+        let Some(routes) = self
+            .review
+            .as_deref()
+            .and_then(engine::Plan::profile_routes)
+        else {
             return;
         };
         let response = Modal::new(Id::new("profile_routes")).show(ctx, |ui| {
             ui.set_width(440.);
             title(ui, "Подключиться по правилам профиля?");
             label(ui, "Нет активных правил. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs, в том числе адреса из выключенных списков.");
+            if let Some(text)=self.review.as_ref().and_then(|p|p.warning){
+                ui.colored_label(RED,text);
+            }
             for net in routes.nets.iter().filter(|n| n.prefix_len() == 0) {
                 let warning = if net.addr().is_ipv4() {
                     "Включён весь IPv4-трафик."
@@ -289,7 +301,7 @@ impl App {
         if response.inner {
             let plan = self.review.take().unwrap();
             self.spawn(ctx, "Запуск туннеля", move || {
-                Ok(Event::Connected(Some(plan.connect()?)))
+                Ok(Event::Connected(plan.connect()?))
             });
         } else if response.should_close() {
             self.review = None;
@@ -331,8 +343,11 @@ impl App {
             ui.horizontal(|ui| {
                 if active {
                     if primary(ui, "Отключить") {
-                        self.session = None;
-                        self.note = Some(("Туннель остановлен.".into(), TEAL));
+                        let session = self.session.take();
+                        self.spawn(ui.ctx(), "Отключение WireGuardNT", move || {
+                            drop(session);
+                            Ok(Event::Message("Туннель остановлен.".into()))
+                        });
                     }
                 } else {
                     ui.add_enabled_ui(self.settings.profile.is_some(), |ui| {
@@ -348,6 +363,9 @@ impl App {
             if let Some(session) = &self.session {
                 ui.separator();
                 traffic(ui, session.stats());
+                if let Some(text) = session.warning {
+                    ui.colored_label(RED, text);
+                }
             } else {
                 label(
                     ui,
@@ -825,6 +843,20 @@ impl App {
 
     fn apps(&mut self, ui: &mut Ui) {
         let editable = self.session.is_none();
+        if editable {
+            card(ui, |ui| {
+                title(ui, "Маршрутизация приложений");
+                label(
+                    ui,
+                    "Для правил по .exe один раз установите подписанный драйвер ProtonVPN Callout от имени администратора. Для списков IP он не нужен.",
+                );
+                if secondary(ui, "Установить драйвер WFP") {
+                    self.spawn(ui.ctx(), "Установка драйвера WFP", || {
+                        engine::install_wfp().map(Event::Message)
+                    });
+                }
+            });
+        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 title(ui, "Через WireGuard");
