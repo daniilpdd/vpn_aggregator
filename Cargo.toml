@@ -1,6 +1,6 @@
 [package]
 name = "vpn_aggregator"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -19,12 +19,14 @@ sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader",
     "Win32_System_Rpc", "Win32_System_Services", "Win32_Networking_WinSock",
     "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_SystemInformation",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
 ] }
 

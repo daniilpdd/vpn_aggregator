@@ -140,6 +140,12 @@ pub fn nav(ui: &mut Ui, index: usize, name: &str, selected: bool) -> bool {
             p.line_segment([c - vec2(8., 0.), c + vec2(8., 0.)], st);
             p.add(Shape::ellipse_stroke(c, vec2(3.5, 8.), st));
         }
+        4 => {
+            for (dy, dx) in [(-6., -3.), (0., 4.), (6., -2.)] {
+                p.line_segment([c + vec2(-8., dy), c + vec2(8., dy)], st);
+                p.circle_filled(c + vec2(dx, dy), 2.6, fg);
+            }
+        }
         _ => {
             for dx in [-4.5, 4.5] {
                 for dy in [-4.5, 4.5] {
