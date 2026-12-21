@@ -49,7 +49,8 @@ enum Event {
     Processes(Vec<String>),
     Review(engine::Plan),
     Connected(Option<Session>),
-    Preview(List),
+    Preview(bgp::Download),
+    Imported(Settings, String, bool),
 }
 
 struct Task {
@@ -58,6 +59,31 @@ struct Task {
 }
 
 const TABS: [&str; 4] = ["Подключение", "Списки IP", "Сети BGP", "Приложения"];
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    #[default]
+    Refilter,
+    Server,
+    Ripe,
+}
+
+struct ServerFields {
+    address: String,
+    remote: String,
+    local: String,
+}
+
+impl Default for ServerFields {
+    fn default() -> Self {
+        let preset = bgp::peer::REFILTER;
+        Self {
+            address: preset.address.ip().to_string(),
+            remote: preset.remote.to_string(),
+            local: preset.local.to_string(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct App {
@@ -72,7 +98,9 @@ struct App {
     input: String,
     list_name: String,
     query: String,
-    preview: Option<List>,
+    source: Source,
+    server: ServerFields,
+    preview: Option<bgp::Download>,
     processes: Vec<String>,
     search: String,
     test_ip: String,
@@ -153,7 +181,17 @@ impl App {
                         }
                     }
                     Ok(Event::Processes(p)) => self.processes = p,
-                    Ok(Event::Preview(list)) => self.preview = Some(list),
+                    Ok(Event::Preview(result)) => self.preview = Some(result),
+                    Ok(Event::Imported(settings, message, connect)) => {
+                        self.settings = settings;
+                        self.preview = None;
+                        self.page = 0;
+                        if connect {
+                            self.run(ctx, true);
+                        } else {
+                            self.note = Some((message, TEAL));
+                        }
+                    }
                     Ok(Event::Review(plan)) => self.review = Some(plan),
                     Ok(Event::Connected(session)) => {
                         self.note = session
@@ -202,10 +240,10 @@ impl App {
         });
     }
 
-    fn run(&mut self, ui: &Ui, activate: bool) {
+    fn run(&mut self, ctx: &Context, activate: bool) {
         let s = self.settings.clone();
         self.spawn(
-            ui.ctx(),
+            ctx,
             if activate && s.has_rules() {
                 "Запуск туннеля"
             } else {
@@ -299,10 +337,10 @@ impl App {
                 } else {
                     ui.add_enabled_ui(self.settings.profile.is_some(), |ui| {
                         if primary(ui, "Подключить") {
-                            self.run(ui, true);
+                            self.run(ui.ctx(), true);
                         }
                         if secondary(ui, "Проверить") {
-                            self.run(ui, false);
+                            self.run(ui.ctx(), false);
                         }
                     });
                 }
@@ -319,7 +357,18 @@ impl App {
         });
         ui.add_space(4.);
         card(ui, |ui| {
-            title(ui, "Через VPN");
+            ui.horizontal(|ui| {
+                title(ui, "Через VPN");
+                if !active {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary(ui, "Re:filter и BGP") {
+                            self.source = Source::Refilter;
+                            self.preview = None;
+                            self.switch(2, ui.ctx());
+                        }
+                    });
+                }
+            });
             label(
                 ui,
                 if self.settings.has_rules() {
@@ -510,8 +559,14 @@ impl App {
                                     && secondary(ui, "Обновить")
                                 {
                                     self.edit(ui, move |s| {
-                                        s.upsert_bgp(bgp::lookup(&q)?);
-                                        Ok("Сети BGP обновлены.".into())
+                                        let result = bgp::download(&q)?;
+                                        let message = format!(
+                                            "Обновлено сетей — {}. {}",
+                                            result.list.nets.len(),
+                                            result.notice.unwrap_or_default()
+                                        );
+                                        s.upsert_bgp(result.list);
+                                        Ok(message)
                                     });
                                 }
                             });
@@ -526,55 +581,235 @@ impl App {
         }
     }
 
-    fn bgp(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            title(ui, "Поиск в RIPEstat");
-            label(
-                ui,
-                "По IP найдём сеть и номер AS. По номеру AS загрузим сети, которые она объявляет в BGP, из снимка RIPE RIS.",
-            );
-            ui.add_enabled_ui(self.session.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    let field = ui.add(
-                        TextEdit::singleline(&mut self.query)
-                            .hint_text("1.1.1.1 или AS13335")
-                            .desired_width((ui.available_width() - 116.).max(200.))
-                            .margin(9),
-                    );
-                    if field.changed() {
-                        self.preview = None;
-                    }
-                    if primary(ui, "Найти")
-                        || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                    {
-                        self.preview = None;
-                        let q = self.query.clone();
-                        self.spawn(ui.ctx(), "Запрос к RIPEstat", move || {
-                            Ok(Event::Preview(bgp::lookup(&q)?))
-                        });
-                    }
-                })
-            });
-            label(
-                ui,
-                "При поиске введённый IP или номер AS отправляется в RIPEstat.",
-            );
+    fn fetch_source(&mut self, ui: &Ui, query: String, https_only: bool) {
+        self.preview = None;
+        let progress = if https_only {
+            "Загрузка ipsum.lst с GitHub"
+        } else if bgp::is_refilter(&query) {
+            "Получаем Re:filter по BGP или через GitHub"
+        } else if query.starts_with("bgp|") {
+            "Подключаемся и получаем таблицу BGP"
+        } else {
+            "Запрос к RIPEstat"
+        };
+        self.spawn(ui.ctx(), progress, move || {
+            let result = if https_only {
+                bgp::refilter_https()?
+            } else {
+                bgp::download(&query)?
+            };
+            Ok(Event::Preview(result))
         });
-        if let Some(list) = &self.preview {
+    }
+
+    fn refilter_panel(&mut self, ui: &mut Ui) {
+        title(ui, "Маршруты Re:filter");
+        label(
+            ui,
+            "Сначала подключимся к BGP-серверу. Если он недоступен, загрузим список ipsum.lst из репозитория проекта на GitHub.",
+        );
+        let server = bgp::peer::REFILTER;
+        ui.label(
+            RichText::new(format!(
+                "{}    ·    AS{}    ·    локальная AS{}",
+                server.address, server.remote, server.local
+            ))
+            .monospace()
+            .color(MUTED),
+        );
+        let saved = self
+            .settings
+            .lists
+            .iter()
+            .find(|list| list.query.as_deref() == Some(bgp::REFILTER_ID));
+        if let Some(list) = saved {
+            label(
+                ui,
+                format!(
+                    "{}  ·  {} сетей  ·  {}",
+                    list.name,
+                    list.nets.len(),
+                    if list.disabled {
+                        "выключен"
+                    } else {
+                        "включён"
+                    }
+                ),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "Получить маршруты") {
+                self.fetch_source(ui, bgp::REFILTER_ID.into(), false);
+            }
+            if secondary(ui, "Скачать с GitHub") {
+                self.fetch_source(ui, bgp::REFILTER_ID.into(), true);
+            }
+        });
+    }
+
+    fn server_panel(&mut self, ui: &mut Ui) {
+        title(ui, "Прямое подключение BGP");
+        label(
+            ui,
+            "Получим снимок IPv4-маршрутов. Свои сети не публикуем. Порт по умолчанию — 179.",
+        );
+        let mut changed = false;
+        ui.columns(3, |cols| {
+            for (col, (caption, value, hint)) in cols.iter_mut().zip([
+                (
+                    "IPv4 или IPv4:порт",
+                    &mut self.server.address,
+                    "165.22.127.207",
+                ),
+                ("AS сервера", &mut self.server.remote, "65412"),
+                ("Локальная AS", &mut self.server.local, "64999"),
+            ]) {
+                label(col, caption);
+                changed |= col
+                    .add(
+                        TextEdit::singleline(value)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY)
+                            .margin(7),
+                    )
+                    .changed();
+            }
+        });
+        if changed {
+            self.preview = None;
+            self.note = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "Подключиться по BGP") {
+                self.preview = None;
+                match bgp::peer::Peer::from_fields(
+                    &self.server.address,
+                    &self.server.remote,
+                    &self.server.local,
+                ) {
+                    Ok(server) => self.fetch_source(ui, server.query(), false),
+                    Err(e) => self.note = Some((format!("{e:#}"), RED)),
+                }
+            }
+            if secondary(ui, "Параметры Re:filter") {
+                self.server = ServerFields::default();
+                self.note = None;
+                self.preview = None;
+            }
+        });
+        label(
+            ui,
+            "Для автоматического перехода на GitHub используйте вкладку Re:filter.",
+        );
+    }
+
+    fn ripe_panel(&mut self, ui: &mut Ui) {
+        title(ui, "Поиск в RIPEstat");
+        label(
+            ui,
+            "IP покажет его сеть и AS. Номер AS загрузит объявленные ей сети. Для соединения с сервером выберите вкладку BGP.",
+        );
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                TextEdit::singleline(&mut self.query)
+                    .hint_text("1.1.1.1 или AS13335")
+                    .desired_width(ui.available_width() - 116.)
+                    .margin(9),
+            );
+            if field.changed() {
+                self.preview = None;
+            }
+            if primary(ui, "Найти")
+                || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+            {
+                if bgp::is_refilter(&self.query) {
+                    self.source = Source::Refilter;
+                    self.fetch_source(ui, bgp::REFILTER_ID.into(), false);
+                } else if self.query.trim().starts_with("bgp|") {
+                    self.note =
+                        Some(("Для BGP используйте вкладку «Свой BGP-сервер».".into(), RED));
+                } else {
+                    self.fetch_source(ui, self.query.clone(), false);
+                }
+            }
+        });
+        label(ui, "Поисковый запрос отправляется в RIPEstat.");
+    }
+
+    fn bgp(&mut self, ui: &mut Ui) {
+        let editable = self.session.is_none();
+        ui.horizontal_wrapped(|ui| {
+            for (source, text) in [
+                (Source::Refilter, "Re:filter"),
+                (Source::Server, "Свой BGP-сервер"),
+                (Source::Ripe, "Поиск по IP / AS"),
+            ] {
+                if ui.selectable_label(self.source == source, text).clicked()
+                    && source != self.source
+                {
+                    self.source = source;
+                    self.preview = None;
+                    self.note = None;
+                }
+            }
+        });
+        card(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| match self.source {
+                Source::Refilter => self.refilter_panel(ui),
+                Source::Server => self.server_panel(ui),
+                Source::Ripe => self.ripe_panel(ui),
+            });
+        });
+        if let Some(result) = &self.preview {
+            let list = &result.list;
+            let previous = self
+                .settings
+                .lists
+                .iter()
+                .find(|old| old.query == list.query);
             let mut add = false;
+            let mut connect = false;
             card(ui, |ui| {
                 title(ui, &list.name);
-                label(ui, format!("Сетей после объединения — {}", list.nets.len()));
-                show_nets(ui, list);
-                if self.session.is_none() {
-                    add = primary(ui, "Добавить в списки IP");
+                if let Some(reason) = &result.notice {
+                    ui.colored_label(MUTED, "BGP недоступен. Получен резервный список с GitHub.")
+                        .on_hover_text(reason);
                 }
+                label(ui, format!("Сетей после объединения — {}", list.nets.len()));
+                if previous.is_some_and(|l| l.disabled) {
+                    label(
+                        ui,
+                        "Список выключен. После обновления его можно включить на вкладке «Списки IP».",
+                    );
+                }
+                if editable {
+                    ui.horizontal_wrapped(|ui| {
+                        add = primary(
+                            ui,
+                            if previous.is_some() {
+                                "Обновить список"
+                            } else {
+                                "Добавить в списки IP"
+                            },
+                        );
+                        if self.settings.profile.is_some() && !previous.is_some_and(|l| l.disabled)
+                        {
+                            connect = secondary(ui, "Сохранить и подключить VPN");
+                        } else {
+                            label(ui, "Далее — настройки VPN");
+                        }
+                    });
+                }
+                ui.collapsing("Посмотреть сети", |ui| show_nets(ui, list));
             });
-            if add {
-                let list = self.preview.take().unwrap();
-                self.edit(ui, move |s| {
+            if add || connect {
+                let list = list.clone();
+                let mut s = self.settings.clone();
+                self.spawn(ui.ctx(), "Сохраняем сети", move || {
+                    let message = format!("Сохранено сетей — {}. {}", list.nets.len(), list.name);
                     s.upsert_bgp(list);
-                    Ok("Сети BGP сохранены в списках IP.".into())
+                    store::save(&s)?;
+                    Ok(Event::Imported(s, message, connect))
                 });
             }
         }

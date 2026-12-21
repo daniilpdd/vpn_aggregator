@@ -315,6 +315,22 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "checks a real Re:filter snapshot with a synthetic WireGuard profile, no TUN"]
+    fn live_refilter_config() -> Result<()> {
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn-engine.exe");
+        let mut settings = Settings::default();
+        let feed = crate::bgp::refilter_https()?;
+        let count = feed.list.nets.len();
+        settings.upsert_bgp(feed.list);
+        let plan = compile(&settings, SAMPLE)?;
+        assert!(plan.profile_routes().is_none());
+        let mut session = Session::launch(&exe, "check", &plan.config)?;
+        assert!(session.child.wait()?.success());
+        println!("Accepted {count} Re:filter networks");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires target/release/vpn-engine.exe"]
     fn check_binary() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn-engine.exe");
