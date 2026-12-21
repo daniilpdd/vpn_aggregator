@@ -1,0 +1,240 @@
+use crate::{routes::Settings, windows, wireguard};
+use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    os::windows::{io::OwnedHandle, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use zeroize::Zeroizing;
+
+const ENGINE_HASH: &str = "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663";
+const SMALL_TABLE: usize = 256;
+
+#[derive(Serialize)]
+struct Config<'a> {
+    log: Value,
+    dns: Value,
+    inbounds: [Value; 1],
+    endpoints: [wireguard::WireGuard<'a>; 1],
+    outbounds: [Value; 1],
+    route: Route<'a>,
+}
+
+#[derive(Serialize)]
+struct Route<'a> {
+    auto_detect_interface: bool,
+    default_domain_resolver: &'static str,
+    rules: Vec<Rule<'a>>,
+    #[serde(rename = "final")]
+    fallback: &'static str,
+}
+
+#[derive(Serialize)]
+struct Rule<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_cidr: Option<&'a [IpNet]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_path_regex: Option<Vec<String>>,
+    action: &'static str,
+    outbound: &'static str,
+}
+
+fn path_pattern(path: &str) -> String {
+    let mut pattern = String::from("(?i)^");
+    for c in path.chars() {
+        if r"\.+*?()|[]{}^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('$');
+    pattern
+}
+
+fn compile(settings: &Settings, profile: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let wg = wireguard::parse(profile)?;
+    let nets = settings.networks();
+    ensure!(
+        !nets.is_empty() || !settings.apps.is_empty(),
+        "Добавьте хотя бы один список или приложение"
+    );
+    let mut tun = json!({"type":"tun","tag":"capture","interface_name":"VpnAggregator",
+        "address":["172.29.254.1/30","fd8a:9a1f:2c3b::1/126"],"auto_route":true,"stack":"system",
+        "mtu":wg.mtu, "dns_mode":"disabled"});
+    let mut rules = Vec::new();
+    if !nets.is_empty() {
+        if settings.apps.is_empty() && nets.len() <= SMALL_TABLE {
+            // Leave unrelated traffic in the Windows network stack.
+            tun["route_address"] = json!(nets);
+        }
+        rules.push(Rule {
+            ip_cidr: Some(&nets),
+            process_path_regex: None,
+            action: "route",
+            outbound: "vpn",
+        });
+    }
+    if !settings.apps.is_empty() {
+        let patterns = settings.apps.iter().map(|s| path_pattern(s)).collect();
+        rules.push(Rule {
+            ip_cidr: None,
+            process_path_regex: Some(patterns),
+            action: "route",
+            outbound: "vpn",
+        });
+    }
+    let config = Config {
+        log: json!({"level":"warn"}),
+        dns: json!({"servers":[{"type":"local","tag":"system-dns"}]}),
+        inbounds: [tun],
+        endpoints: [wg],
+        outbounds: [json!({"type":"direct","tag":"direct"})],
+        route: Route {
+            auto_detect_interface: true,
+            default_domain_resolver: "system-dns",
+            rules,
+            fallback: "direct",
+        },
+    };
+    Ok(Zeroizing::new(serde_json::to_vec(&config)?))
+}
+
+fn binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?.with_file_name("sing-box.exe");
+    let mut file = File::open(&exe).context("Поместите sing-box.exe рядом с приложением")?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    ensure!(
+        format!("{:x}", digest.finalize()) == ENGINE_HASH,
+        "Нужен проверенный sing-box 1.14.10 x64. См. README"
+    );
+    Ok(exe)
+}
+
+pub struct Session {
+    child: Child,
+    _job: OwnedHandle,
+}
+
+impl Session {
+    fn launch(exe: &Path, mode: &str, config: &[u8]) -> Result<Self> {
+        let mut child = Command::new(exe)
+            .args([mode, "-c", "stdin"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Не удалось запустить sing-box")?;
+        let job = windows::bind_lifetime(&child).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
+        let mut session = Self { child, _job: job };
+        let mut stdin = session.child.stdin.take().context("Нет stdin у sing-box")?;
+        stdin
+            .write_all(config)
+            .context("Движок не принял конфигурацию")?;
+        Ok(session)
+    }
+
+    pub fn running(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn prepare(settings: &Settings, activate: bool) -> Result<Option<Session>> {
+    let path = settings
+        .profile
+        .as_deref()
+        .context("Выберите .conf WireGuard")?;
+    let profile =
+        Zeroizing::new(fs::read_to_string(path).context("Не удалось прочитать .conf WireGuard")?);
+    let config = compile(settings, &profile)?;
+    let exe = binary()?;
+    let mut check = Session::launch(&exe, "check", &config)?;
+    ensure!(
+        check.child.wait()?.success(),
+        "sing-box отклонил профиль или правила"
+    );
+    if !activate {
+        return Ok(None);
+    }
+    let mut session = Session::launch(&exe, "run", &config)?;
+    std::thread::sleep(Duration::from_millis(900));
+    ensure!(
+        session.running()?,
+        "Не удалось запустить туннель. Проверьте права администратора и Endpoint"
+    );
+    Ok(Some(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{routes::import, wireguard::SAMPLE};
+
+    fn settings() -> Settings {
+        Settings {
+            lists: vec![import(&b"192.0.2.0/24"[..], "test".into()).unwrap().into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn separate_or_rules_and_default_direct() {
+        let mut s = settings();
+        let small: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        assert_eq!(small["inbounds"][0]["route_address"][0], "192.0.2.0/24");
+        s.add_app(r"C:\Tools (x64)\my.app.exe".into());
+        let v: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        assert_eq!(v["route"]["rules"][0]["ip_cidr"][0], "192.0.2.0/24");
+        assert_eq!(
+            v["route"]["rules"][1]["process_path_regex"][0],
+            r"(?i)^C:\\Tools \(x64\)\\my\.app\.exe$"
+        );
+        assert_eq!(v["route"]["final"], "direct");
+        assert!(v["inbounds"][0].get("route_address").is_none());
+        s.lists.clear();
+        let v: Value = serde_json::from_slice(&compile(&s, SAMPLE).unwrap()).unwrap();
+        assert_eq!(v["route"]["rules"].as_array().unwrap().len(), 1);
+        assert!(compile(&Settings::default(), SAMPLE).is_err());
+    }
+    #[test]
+    fn never_expand_peer_permissions() {
+        let profile = SAMPLE.replace("0.0.0.0/0, ::/0", "10.0.0.0/8");
+        let v: Value = serde_json::from_slice(&compile(&settings(), &profile).unwrap()).unwrap();
+        assert_eq!(
+            v["endpoints"][0]["peers"][0]["allowed_ips"],
+            json!(["10.0.0.0/8"])
+        );
+    }
+    #[test]
+    #[ignore = "requires target/release/sing-box.exe"]
+    fn check_binary() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sing-box.exe");
+        let mut s = settings();
+        for host in ["[2001:db8::1]", "vpn.example.org", "192.0.2.100"] {
+            let profile = SAMPLE.replace("[2001:db8::1]", host);
+            let config = compile(&s, &profile).unwrap();
+            let mut session = Session::launch(&path, "check", &config).unwrap();
+            assert!(session.child.wait().unwrap().success());
+            s.add_app(r"C:\Program Files (x86)\Browser\app.exe".into());
+        }
+    }
+}
