@@ -1,5 +1,6 @@
 use crate::{
     routes::{List, Settings},
+    stats::{Monitor, Stats},
     windows, wireguard,
 };
 use anyhow::{Context, Result, ensure};
@@ -18,7 +19,7 @@ use std::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use zeroize::Zeroizing;
 
-const ENGINE_HASH: &str = "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663";
+const ENGINE_HASH: &str = "edda5b361af73fbf62b0b70a9730dcfa01c9452f89591f964732552e8c9d23d8";
 const SMALL_TABLE: usize = 256;
 
 #[derive(Serialize)]
@@ -109,7 +110,7 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         });
     }
     let config = Config {
-        log: json!({"level":"warn"}),
+        log: json!({"disabled":true}),
         dns: json!({"servers":[{"type":"local","tag":"system-dns"}]}),
         inbounds: [tun],
         endpoints: [wg],
@@ -135,13 +136,13 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
 }
 
 fn binary() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?.with_file_name("sing-box.exe");
-    let mut file = File::open(&exe).context("Поместите sing-box.exe рядом с приложением")?;
+    let exe = std::env::current_exe()?.with_file_name("vpn-engine.exe");
+    let mut file = File::open(&exe).context("Поместите vpn-engine.exe рядом с приложением")?;
     let mut digest = Sha256::new();
     io::copy(&mut file, &mut digest)?;
     ensure!(
         format!("{:x}", digest.finalize()) == ENGINE_HASH,
-        "Нужен проверенный sing-box 1.14.10 x64. См. README"
+        "Нужен vpn-engine.exe из комплекта приложения. См. README"
     );
     Ok(exe)
 }
@@ -149,6 +150,7 @@ fn binary() -> Result<PathBuf> {
 pub struct Session {
     child: Child,
     _job: OwnedHandle,
+    monitor: Monitor,
 }
 
 impl Session {
@@ -157,7 +159,15 @@ impl Session {
             .args([mode, "-c", "stdin"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .env(
+                "VPN_AGGREGATOR_STATS",
+                if mode == "run" { "1" } else { "0" },
+            )
+            .stdout(if mode == "run" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null())
             .spawn()
             .context("Не удалось запустить sing-box")?;
@@ -165,7 +175,14 @@ impl Session {
             let _ = child.kill();
             let _ = child.wait();
         })?;
-        let mut session = Self { child, _job: job };
+        let mut session = Self {
+            child,
+            _job: job,
+            monitor: Monitor::default(),
+        };
+        if let Some(pipe) = session.child.stdout.take() {
+            session.monitor.start(pipe)?;
+        }
         let mut stdin = session.child.stdin.take().context("Нет stdin у sing-box")?;
         stdin
             .write_all(config)
@@ -175,6 +192,10 @@ impl Session {
 
     pub fn running(&mut self) -> Result<bool> {
         Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub fn stats(&self) -> Option<Stats> {
+        self.monitor.latest()
     }
 }
 
@@ -294,9 +315,9 @@ mod tests {
         );
     }
     #[test]
-    #[ignore = "requires target/release/sing-box.exe"]
+    #[ignore = "requires target/release/vpn-engine.exe"]
     fn check_binary() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sing-box.exe");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn-engine.exe");
         let mut s = Settings::default();
         for host in ["[2001:db8::1]", "vpn.example.org", "192.0.2.100"] {
             let profile = SAMPLE.replace("[2001:db8::1]", host);
@@ -312,6 +333,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "two real WireGuard peers with synthetic keys and loopback UDP only"]
+    fn loopback_handshake() -> Result<()> {
+        use crate::stats::State;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::{net::UdpSocket, time::Instant};
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn-engine.exe");
+        // A loopback relay learns the ephemeral ports without exposing a fixed listener.
+        let relay = UdpSocket::bind("127.0.0.1:0")?;
+        relay.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let launch = |id: u8, remote_public: &str| -> Result<Session> {
+            let mut cfg: Value = serde_json::from_slice(&compile(&settings(), SAMPLE)?.config)?;
+            cfg["inbounds"] = json!([]);
+            cfg["route"]["auto_detect_interface"] = json!(false);
+            let ep = &mut cfg["endpoints"][0];
+            ep["private_key"] = json!(STANDARD.encode([id; 32]));
+            ep["address"] = json!([format!("10.88.0.{id}/32")]);
+            ep["peers"][0] = json!({"address":"127.0.0.1","port":relay.local_addr()?.port(),
+                "public_key":remote_public,"allowed_ips":["10.88.0.0/24"],"persistent_keepalive_interval":1});
+            Session::launch(&exe, "run", &serde_json::to_vec(&cfg)?)
+        };
+        let mut a = launch(1, "zo060cy2M+x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk=")?;
+        let mut b = launch(2, "pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk=")?;
+        let mut first = None;
+        let mut second = None;
+        let mut packet = [0u8; 2048];
+        let start = Instant::now();
+        loop {
+            ensure!(a.running()? && b.running()?, "Local engine exited");
+            ensure!(
+                start.elapsed() < Duration::from_secs(12),
+                "No confirmed handshake: {:?} / {:?}",
+                a.stats(),
+                b.stats()
+            );
+            match relay.recv_from(&mut packet) {
+                Ok((size, source)) => {
+                    if *first.get_or_insert(source) != source {
+                        second.get_or_insert(source);
+                    }
+                    if let Some(other) = if Some(source) == first { second } else { first } {
+                        relay.send_to(&packet[..size], other)?;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let (Some(left), Some(right)) = (a.stats(), b.stats())
+                && [left, right].iter().all(|s| {
+                    s.state == State::Established && s.handshake.is_some() && s.rx > 0 && s.tx > 0
+                })
+            {
+                println!("Local WireGuard sessions: {left:?} / {right:?}");
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "uses sing-box and loopback sockets, without TUN or system route changes"]
     fn loopback_routes() -> Result<()> {
         use std::{
@@ -319,7 +403,7 @@ mod tests {
             net::{TcpListener, TcpStream, UdpSocket},
             time::Instant,
         };
-        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sing-box.exe");
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn-engine.exe");
         let peer = UdpSocket::bind("127.0.0.1:0")?;
         peer.set_read_timeout(Some(Duration::from_secs(3)))?;
         let profile = SAMPLE

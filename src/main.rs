@@ -11,7 +11,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use style::*;
 use vpn_aggregator::{
@@ -65,6 +65,7 @@ struct App {
     page: usize,
     task: Option<Task>,
     session: Option<Session>,
+    last_health_check: Option<Instant>,
     review: Option<engine::Plan>,
     note: Option<(String, Color32)>,
     load_failed: bool,
@@ -155,15 +156,10 @@ impl App {
                     Ok(Event::Preview(list)) => self.preview = Some(list),
                     Ok(Event::Review(plan)) => self.review = Some(plan),
                     Ok(Event::Connected(session)) => {
-                        self.note = Some((
-                            if session.is_some() {
-                                "Движок запущен. Обмен с сервером не проверен."
-                            } else {
-                                "Профиль и правила прошли проверку sing-box."
-                            }
-                            .into(),
-                            TEAL,
-                        ));
+                        self.note = session
+                            .is_none()
+                            .then(|| ("Профиль и правила прошли проверку sing-box.".into(), TEAL));
+                        self.last_health_check = None;
                         self.session = session;
                     }
                     Err(e) => {
@@ -175,7 +171,14 @@ impl App {
             }
         }
         if let Some(session) = &mut self.session {
-            ctx.request_repaint_after(Duration::from_secs(2));
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self
+                .last_health_check
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
+                return;
+            }
+            self.last_health_check = Some(Instant::now());
             if !matches!(session.running(), Ok(true)) || !windows::tunnel_up() {
                 self.session = None;
                 self.note = Some(("Туннель остановился. VPN больше не активен.".into(), RED));
@@ -304,14 +307,15 @@ impl App {
                     });
                 }
             });
-            label(
-                ui,
-                if active {
-                    "Чтобы изменить правила, отключите туннель."
-                } else {
-                    "Для запуска нужны права администратора. DNS остаётся системным."
-                },
-            );
+            if let Some(session) = &self.session {
+                ui.separator();
+                traffic(ui, session.stats());
+            } else {
+                label(
+                    ui,
+                    "Для запуска нужны права администратора. DNS остаётся системным.",
+                );
+            }
         });
         ui.add_space(4.);
         card(ui, |ui| {
@@ -711,7 +715,11 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(TABS[self.page]).size(28.).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        status(ui, self.session.is_some())
+                        status(
+                            ui,
+                            self.session.is_some(),
+                            self.session.as_ref().and_then(Session::stats),
+                        )
                     });
                 });
                 ui.add_space(5.);

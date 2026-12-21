@@ -1,27 +1,24 @@
-# Build a local Windows x64 folder. No service installation or elevation.
+# Local Windows amd64 packaging. No installation or elevation required.
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
+    $engine = 'target/vpn-engine.exe'
+    $source = 'target/engine-src/sing-box-1.14.10'
+    if (!(Test-Path -LiteralPath $engine) -or !(Test-Path -LiteralPath "$source/wg-local/LICENSE") -or
+        (Get-Item -LiteralPath 'engine/vpn_stats.go').LastWriteTimeUtc -gt (Get-Item -LiteralPath $engine).LastWriteTimeUtc -or
+        (Get-Item -LiteralPath 'engine/build.ps1').LastWriteTimeUtc -gt (Get-Item -LiteralPath $engine).LastWriteTimeUtc) {
+        & .\engine\build.ps1
+    }
+    if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne 'edda5b361af73fbf62b0b70a9730dcfa01c9452f89591f964732552e8c9d23d8') {
+        throw 'Invalid vpn-engine SHA-256. Rebuild with engine/build.ps1 and verify the source version.'
+    }
     cargo build --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
-    $version = '1.14.10'
-    $folder = "sing-box-$version-windows-amd64"
-    $archive = "target/sing-box-$version.zip"
-    if (-not (Test-Path -LiteralPath $archive)) {
-        Invoke-WebRequest "https://github.com/SagerNet/sing-box/releases/download/v$version/$folder.zip" -OutFile $archive
-    }
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77') {
-        throw 'Invalid sing-box archive SHA-256'
-    }
-    Expand-Archive -LiteralPath $archive -DestinationPath target/engine -Force
-    $engine = "target/engine/$folder/sing-box.exe"
-    if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne '60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663') {
-        throw 'Invalid sing-box SHA-256'
-    }
-    Copy-Item -LiteralPath $engine -Destination target/release/sing-box.exe
+    Copy-Item -LiteralPath $engine -Destination target/release/vpn-engine.exe
     New-Item -ItemType Directory -Force -Path dist | Out-Null
-    Copy-Item -LiteralPath target/release/vpn_aggregator.exe,$engine,README.md -Destination dist
-    Copy-Item -LiteralPath "target/engine/$folder/LICENSE" -Destination dist/LICENSE-sing-box
+    Copy-Item -LiteralPath $engine,target/release/vpn_aggregator.exe,README.md -Destination dist
+    Copy-Item -LiteralPath "$source/LICENSE" -Destination dist/LICENSE-sing-box
+    Copy-Item -LiteralPath "$source/wg-local/LICENSE" -Destination dist/LICENSE-wireguard-go
     Write-Output 'Ready: dist/vpn_aggregator.exe'
 } finally {
     Pop-Location

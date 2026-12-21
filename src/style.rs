@@ -1,4 +1,5 @@
 use eframe::egui::*;
+use vpn_aggregator::stats::{State, Stats};
 
 pub const CANVAS: Color32 = Color32::from_rgb(244, 247, 250);
 pub const NAV: Color32 = Color32::from_rgb(19, 32, 49);
@@ -162,11 +163,93 @@ pub fn nav(ui: &mut Ui, index: usize, name: &str, selected: bool) -> bool {
     res.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-pub fn status(ui: &mut Ui, active: bool) {
-    let (color, fill, text) = if active {
-        (TEAL, Color32::from_rgb(217, 245, 236), "Туннель запущен")
+fn size(bytes: u64) -> String {
+    let units = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"];
+    if bytes < 1024 {
+        return format!("{bytes} Б");
+    }
+    let mut value = bytes as f64;
+    let mut index = 0;
+    while value >= 1024. && index + 1 < units.len() {
+        value /= 1024.;
+        index += 1;
+    }
+    format!("{value:.2} {}", units[index])
+}
+
+fn handshake_time(seconds: u64) -> Option<(String, String)> {
+    let local = chrono::DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0)?
+        .with_timezone(&chrono::Local);
+    let elapsed = (chrono::Local::now() - local).num_seconds().max(0);
+    let age = match elapsed {
+        0..=59 => format!("{elapsed} с назад"),
+        60..=3599 => format!("{} мин назад", elapsed / 60),
+        _ => local.format("%d.%m.%Y").to_string(),
+    };
+    Some((local.format("%H:%M:%S").to_string(), age))
+}
+
+pub fn traffic(ui: &mut Ui, stats: Option<Stats>) {
+    ui.columns(3, |cols| {
+        label(&mut cols[0], "Последний handshake");
+        let (time, age) = stats
+            .and_then(|s| s.handshake)
+            .and_then(handshake_time)
+            .unwrap_or_else(|| {
+                (
+                    "—".into(),
+                    if stats.is_some() {
+                        "Ещё не было"
+                    } else {
+                        "Нет данных"
+                    }
+                    .into(),
+                )
+            });
+        title(&mut cols[0], &time);
+        label(&mut cols[0], age);
+        for (i, name, n) in [
+            (1, "Получено", stats.map(|s| s.rx)),
+            (2, "Отправлено", stats.map(|s| s.tx)),
+        ] {
+            label(&mut cols[i], name);
+            let value = n.map(size).unwrap_or_else(|| "—".into());
+            title(&mut cols[i], &value);
+            if let Some(bytes) = n {
+                label(&mut cols[i], format!("{bytes} байт"));
+            }
+        }
+    });
+}
+
+fn status_text(active: bool, stats: Option<Stats>) -> &'static str {
+    if !active {
+        return "Отключено";
+    }
+    let Some(s) = stats else {
+        return "Нет данных WireGuard";
+    };
+    match s.state {
+        State::Established => "Подключено",
+        State::Handshake => "Идёт handshake",
+        State::Expired => "Сессия истекла",
+        State::Idle if s.handshake.is_some() => "Сессия завершена",
+        State::Idle if s.tx > 0 => "Нет ответа",
+        State::Idle => "Ожидание трафика",
+    }
+}
+
+pub fn status(ui: &mut Ui, active: bool, stats: Option<Stats>) {
+    let text = status_text(active, stats);
+    let (color, fill) = if !active {
+        (MUTED, Color32::from_rgb(229, 236, 243))
+    } else if stats.is_some_and(|s| s.state == State::Established) {
+        (TEAL, Color32::from_rgb(217, 245, 236))
     } else {
-        (MUTED, Color32::from_rgb(229, 236, 243), "Отключено")
+        (
+            Color32::from_rgb(133, 76, 8),
+            Color32::from_rgb(255, 239, 209),
+        )
     };
     Frame::new()
         .fill(fill)
@@ -179,4 +262,30 @@ pub fn status(ui: &mut Ui, active: bool) {
                 ui.label(RichText::new(text).color(color).size(14.));
             });
         });
+}
+
+#[test]
+fn dashboard_status_and_units() {
+    assert_eq!(size(1023), "1023 Б");
+    assert_eq!(size(1536), "1.50 КиБ");
+    assert_eq!(size(1 << 32), "4.00 ГиБ");
+    assert_eq!(status_text(false, None), "Отключено");
+    assert_eq!(status_text(true, None), "Нет данных WireGuard");
+    let s = Stats {
+        state: State::Established,
+        handshake: Some(1700000000),
+        rx: 1,
+        tx: 2,
+    };
+    assert_eq!(status_text(true, Some(s)), "Подключено");
+    assert_eq!(
+        status_text(
+            true,
+            Some(Stats {
+                state: State::Expired,
+                ..s
+            })
+        ),
+        "Сессия истекла"
+    );
 }
