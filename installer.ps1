@@ -10,17 +10,17 @@ if (!(Test-Path -LiteralPath $Iscc -PathType Leaf)) {
 $manifest = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
 $version = $manifest.packages[0].version
 if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
-& "$PSScriptRoot\package.ps1"
-
 $dist = Join-Path $PSScriptRoot 'dist'
+$bundle = Join-Path $dist "VPN-Aggregator-$version-x64"
+& "$PSScriptRoot\package.ps1" -OutputDir $bundle
 $base = "VPN-Aggregator-$version-x64-Setup"
 foreach ($path in 'wireguard.dll','wfp\ProtonVPN.CalloutDriver.sys','wfp\protonvpn.calloutdriver.cat') {
-    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $dist $path)
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $bundle $path)
     if ($signature.Status -ne 'Valid') { throw "Invalid signature: $path" }
 }
 
 function Build-Setup($Directory, $Name, [string[]]$Options) {
-    & $Iscc --quiet --messages-jsonl "--define=AppVersion=$version" "--output-dir=$Directory" "--output-filename=$Name" @Options 'installer\vpn-aggregator.iss'
+    & $Iscc --quiet --messages-jsonl "--define=AppVersion=$version" "--define=Bundle=$bundle" "--output-dir=$Directory" "--output-filename=$Name" @Options 'installer\vpn-aggregator.iss'
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
 }
 
@@ -38,7 +38,7 @@ if ($SmokeTest) {
         'LICENSE-Proton.txt','LICENSE-WireGuardNT.txt','ProtonVPN.CalloutDriver-source.zip','README.md','app.ico'
     )
     foreach ($name in $expected) {
-        $origin = if ($name -eq 'app.ico') { 'installer' } else { $dist }
+        $origin = if ($name -eq 'app.ico') { 'installer' } else { $bundle }
         if ((Get-FileHash -LiteralPath "$origin\$name").Hash -ne (Get-FileHash -LiteralPath "$app\$name").Hash) {
             throw "Unexpected installed file: $name"
         }

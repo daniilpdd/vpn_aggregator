@@ -1,8 +1,9 @@
+param([string]$OutputDir = "$PSScriptRoot\dist")
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $cache = Join-Path $PSScriptRoot 'target\native'
 $release = Join-Path $PSScriptRoot 'target\release'
-$dist = Join-Path $PSScriptRoot 'dist'
+$dist = $OutputDir
 $root = 'https://raw.githubusercontent.com/ProtonVPN/win-app/52b9967ae9b196117adce7a52774dc148672b72c'
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
 
@@ -30,8 +31,30 @@ $files = @{
     'ProtonVPN.CalloutDriver.sys' = 'BA788FFDC1BD95DD4AA0ECCB1B43A5E512EAE09FB2D8D623E7266BDE65D79E00'
     'protonvpn.calloutdriver.cat' = 'D241CCF64212232D9FAD0B775B63F93298B3621ABA097A0551945C73782EB9E8'
 }
+$driver = Join-Path $cache 'signed-x64'
+New-Item -ItemType Directory -Force -Path $driver | Out-Null
 foreach ($name in $files.Keys) {
     Get-PinnedFile $name "$root/Setup/Native/x64/$name" $files[$name]
+    $source = Join-Path $cache $name
+    $output = Join-Path $driver $name
+    if ($name -eq 'ProtonVPN.CalloutDriver.inf') {
+        # Upstream Git stores LF. Restore the exact CRLF bytes signed by Microsoft.
+        $text = [IO.File]::ReadAllText($source, [Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText($output, $text.Replace("`n", "`r`n"), [Text.Encoding]::ASCII)
+        Assert-FileDigest $output '9DD563293C24DF9D52CD29EF87F59498E507828B0C425BDB3674F8D5BB47AFE9'
+    } else {
+        Copy-Item -LiteralPath $source -Destination $output -Force
+    }
+}
+# A valid signature on the CAT alone does not establish membership of the INF or SYS.
+$kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10
+$signTool = Get-ChildItem -Path (Join-Path $kits 'bin\10.*\x64\signtool.exe') |
+    Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+if (!$signTool) { throw 'SignTool not found. Install Windows SDK Signing Tools.' }
+$catalog = Join-Path $driver 'protonvpn.calloutdriver.cat'
+foreach ($member in 'ProtonVPN.CalloutDriver.inf', 'ProtonVPN.CalloutDriver.sys') {
+    & $signTool.FullName verify /kp /c $catalog (Join-Path $driver $member)
+    if ($LASTEXITCODE -ne 0) { throw "Kernel driver catalog verification failed: $member" }
 }
 Get-PinnedFile 'LICENSE-Proton' "$root/LICENSE" '8B1BA204BB69A0ADE2BFCF65EF294A920F6BB361B317DBA43C7EF29D96332B9B'
 # Link the runtime into the distributed executable for clean Windows installations.
@@ -45,12 +68,15 @@ try {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $previousFlags
 }
 
+# Fail before changing the driver bundle if the old executable is in use.
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "target\$target\release\vpn_aggregator.exe") -Destination $dist -Force
 foreach ($dir in @($release, $dist)) {
     $wfp = Join-Path $dir 'wfp'
     New-Item -ItemType Directory -Force -Path $wfp | Out-Null
     Copy-Item -LiteralPath $dll -Destination $dir -Force
     foreach ($name in $files.Keys) {
-        Copy-Item -LiteralPath (Join-Path $cache $name) -Destination $wfp -Force
+        Copy-Item -LiteralPath (Join-Path $driver $name) -Destination $wfp -Force
     }
 }
 Copy-Item -LiteralPath (Join-Path $cache 'wireguard-nt\LICENSE.txt') -Destination (Join-Path $dist 'LICENSE-WireGuardNT.txt') -Force
@@ -70,6 +96,5 @@ try {
     if ($zip) { $zip.Dispose() }
     $archive.Dispose()
 }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "target\$target\release\vpn_aggregator.exe") -Destination $dist -Force
 Copy-Item -LiteralPath 'README.md' -Destination $dist -Force
 Write-Host "Built $dist\vpn_aggregator.exe"
