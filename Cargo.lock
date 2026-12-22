@@ -2392,6 +2392,7 @@ name = "vpn_aggregator"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "eframe",
