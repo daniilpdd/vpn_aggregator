@@ -1,3 +1,4 @@
+mod dns;
 mod driver;
 mod interface;
 mod nt;
@@ -70,6 +71,7 @@ pub struct Plan {
     apps: Vec<String>,
     policy: Policy,
     profile_routes: Option<List>,
+    pub profile_summary: Option<String>,
     pub warning: Option<&'static str>,
 }
 
@@ -104,12 +106,13 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         !nets.is_empty() || !apps.is_empty(),
         "Добавьте список или приложение"
     );
-    let policy = Policy::compile(&wg.address, &nets, !apps.is_empty());
+    let mut policy = Policy::compile(&wg.address, &nets, !apps.is_empty());
     ensure!(
         !policy.routes.is_empty(),
         "В Address нет семейства IP выбранных сетей. Проверьте профиль и списки."
     );
     let warning = warning(&policy, &wg, !apps.is_empty());
+    let profile_summary = (!explicit).then(|| policy.profile_settings(&wg, dns::supported()));
     let profile_routes = (!explicit).then(|| List {
         name: "AllowedIPs".into(),
         nets: nets.into(),
@@ -123,6 +126,7 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         apps,
         policy,
         profile_routes,
+        profile_summary,
         warning,
     })
 }
@@ -165,8 +169,9 @@ impl Plan {
         self.profile_routes.as_ref()
     }
 
-    pub fn connect(self) -> Result<Session> {
-        Session::launch(
+    pub fn connect(mut self) -> Result<Session> {
+        let summary = self.profile_summary.take();
+        let mut session = Session::launch(
             self.warning,
             self.profile_id,
             move || self.activate(),
@@ -189,7 +194,9 @@ impl Plan {
                 wfp?;
                 Ok(())
             },
-        )
+        )?;
+        session.profile_summary = summary;
+        Ok(session)
     }
 
     fn activate(
@@ -228,6 +235,7 @@ impl Plan {
 
 pub struct Session {
     profile_id: [u8; 32],
+    pub profile_summary: Option<String>,
     pub warning: Option<&'static str>,
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<Result<()>>>,
@@ -300,6 +308,7 @@ impl Session {
             })?;
         let session = Session {
             profile_id,
+            profile_summary: None,
             stop,
             worker: Some(worker),
             data,
@@ -431,6 +440,61 @@ mod tests {
             );
             assert_eq!(plan.policy.routes.len(), preview.nets.len());
         }
+    }
+
+    #[test]
+    fn profile_dns_follows_only_routable_defaults() {
+        let dual = SAMPLE.replace("DNS=1.1.1.1", "DNS=1.1.1.1, 2001:db8::53");
+        let test = |profile: &str, supported| {
+            let wg = wireguard::parse(profile).unwrap();
+            let mut policy = Policy::compile(&wg.address, &wg.peer.allowed_ips, false);
+            let summary = policy.profile_settings(&wg, supported);
+            (policy, summary)
+        };
+        let (both, _) = test(&dual, true);
+        assert_eq!(both.dns.len(), 2);
+        assert!(both.restrict_dns);
+        let (v4, summary) = test(&dual.replace(", ::/0", ""), true);
+        assert_eq!(v4.dns, ["1.1.1.1".parse::<std::net::IpAddr>().unwrap()]);
+        assert!(summary.contains("IPv6 — вне VPN"));
+        let (v6, _) = test(&dual.replace("0.0.0.0/0, ", ""), true);
+        assert_eq!(v6.dns.len(), 1);
+        assert!(v6.dns[0].is_ipv6());
+        let (missing, summary) = test(&dual.replace(", fd21::2/128", ""), true);
+        assert_eq!(missing.dns, v4.dns);
+        assert!(summary.contains("заблокированы"));
+        let (reserved, _) = test(&dual.replace(":51820", ":53"), true);
+        assert!(!reserved.restrict_dns);
+        assert_eq!(reserved.dns, both.dns);
+        for (policy, summary) in [
+            test(&dual, false),
+            test(&dual.replace("0.0.0.0/0, ::/0", "10.0.0.0/8"), true),
+            test(&SAMPLE.replace("DNS=1.1.1.1", ""), true),
+            test(&SAMPLE.replace("1.1.1.1", "10.4.0.7"), true),
+        ] {
+            assert!(policy.dns.is_empty());
+            assert!(!policy.restrict_dns);
+            assert!(summary.contains("системный"));
+        }
+    }
+
+    #[test]
+    fn disabled_lists_restore_profile_dns_but_explicit_defaults_do_not_change_it() {
+        let mut settings = Settings::default();
+        settings
+            .lists
+            .push(import(&b"0.0.0.0/0"[..], "all".into()).unwrap());
+        let list = compile(&settings, SAMPLE).unwrap();
+        assert!(list.policy.dns.is_empty() && !list.policy.restrict_dns);
+        assert!(list.profile_summary.is_none());
+        settings.lists[0].disabled = true;
+        let profile = compile(&settings, SAMPLE).unwrap();
+        assert_eq!(profile.policy.restrict_dns, dns::supported());
+        assert_eq!(profile.policy.dns.len(), usize::from(dns::supported()));
+        assert!(profile.profile_summary.is_some());
+        settings.add_app(r"C:\Test.exe".into());
+        let apps = compile(&settings, SAMPLE).unwrap();
+        assert!(apps.policy.dns.is_empty() && !apps.policy.restrict_dns);
     }
 
     #[test]

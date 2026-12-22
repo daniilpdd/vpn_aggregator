@@ -8,6 +8,7 @@ type Key = Zeroizing<[u8; 32]>;
 
 pub struct WireGuard {
     pub address: Vec<IpNet>,
+    pub dns: Vec<IpAddr>,
     pub private_key: Key,
     pub mtu: u16,
     pub listen_port: u16,
@@ -58,6 +59,7 @@ pub fn parse(input: &str) -> Result<WireGuard> {
     let mut section = "";
     let mut fields = HashMap::new();
     let mut addresses = Vec::new();
+    let mut dns = Vec::new();
     let mut allowed = Vec::new();
     for (i, line) in input.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.split('#').next().unwrap().trim();
@@ -92,7 +94,23 @@ pub fn parse(input: &str) -> Result<WireGuard> {
                     allowed.push(crate::routes::network(item.trim())?);
                 }
             }
-            ("interface", "dns") => (), // System DNS is left unchanged.
+            ("interface", "dns") => {
+                // WireGuard also accepts search suffixes here. Never pass raw
+                // configuration strings to the Windows DNS settings API.
+                for ip in value
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                {
+                    if !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_loopback()
+                        && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                        && !dns.contains(&ip)
+                    {
+                        dns.push(ip);
+                    }
+                }
+            }
             ("interface", "privatekey" | "mtu" | "listenport")
             | ("peer", "publickey" | "presharedkey" | "endpoint" | "persistentkeepalive") => {
                 ensure!(
@@ -136,6 +154,7 @@ pub fn parse(input: &str) -> Result<WireGuard> {
     ensure!((1280..=65535).contains(&mtu), "MTU должен быть от 1280");
     Ok(WireGuard {
         address: addresses,
+        dns,
         mtu,
         listen_port: number("listenport", 0)?,
         private_key: key(field("privatekey")?)?,
@@ -169,6 +188,22 @@ mod tests {
         assert_eq!(wg.peer.address, "2001:db8::1");
         assert_eq!(wg.address[0].to_string(), "10.4.0.7/24");
         assert_eq!(wg.peer.persistent_keepalive_interval, 25);
+    }
+
+    #[test]
+    fn dns_accepts_repeated_lines_and_ignores_suffixes_and_local_resolvers() {
+        let wg = parse(&SAMPLE.replace(
+            "DNS=1.1.1.1",
+            "DNS=192.0.2.1, example.org, 2001:db8::1\nDNS=192.0.2.1, ::1, 0.0.0.0, 127.0.0.1",
+        ))
+        .unwrap();
+        assert_eq!(
+            wg.dns,
+            [
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ]
+        );
     }
     #[test]
     fn strict_profile_without_key_in_errors() {
