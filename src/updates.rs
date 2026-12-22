@@ -86,6 +86,10 @@ impl Feed {
     }
 
     pub fn check(&self) -> Result<Option<Release>> {
+        self.check_for(VERSION)
+    }
+
+    fn check_for(&self, current: &str) -> Result<Option<Release>> {
         let url = format!("https://github.com/{REPOSITORY}/releases/latest/download/update.json");
         let mut response = match fetch(&url, 20) {
             Err(err)
@@ -105,7 +109,7 @@ impl Feed {
             .with_config()
             .limit(16 * 1024)
             .read_to_vec()?;
-        self.inspect(&data, VERSION)
+        self.inspect(&data, current)
     }
 
     fn inspect(&self, data: &[u8], current: &str) -> Result<Option<Release>> {
@@ -414,6 +418,31 @@ mod tests {
             .unwrap();
         drop(setup);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    #[ignore = "requires signed update.json and installer in dist"]
+    fn verify_packaged_update() -> Result<()> {
+        let feed = Feed::configured();
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist");
+        let data = std::fs::read(dist.join("update.json"))?;
+        assert!(feed.inspect(&data, VERSION)?.is_none());
+        let release = feed.inspect(&data, "0.0.0")?.context("Нет выпуска")?;
+        assert_eq!(release.version(), VERSION);
+        let file = File::open(dist.join(release.manifest.filename()))?;
+        let _verified = release.stage(file, |_| true)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the latest installer from GitHub without running it"]
+    fn live_published_update() -> Result<()> {
+        let feed = Feed::configured();
+        let release = feed.check_for("0.4.2")?.context("Обновление не найдено")?;
+        assert_eq!(release.version(), VERSION);
+        let _verified = release.download(|_| true)?;
+        assert!(feed.check()?.is_none());
+        Ok(())
     }
 
     #[test]
