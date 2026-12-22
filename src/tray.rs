@@ -3,6 +3,7 @@
 use crate::profiles::Profiles;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, ptr};
+use vpn_aggregator::routes::Mode;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     UI::{Shell::*, WindowsAndMessaging::*},
@@ -14,7 +15,7 @@ const PROFILE_BASE: usize = 100;
 
 #[derive(Clone, Default)]
 struct Menu {
-    names: Vec<String>,
+    names: Vec<(String, Mode)>,
     active: usize,
     busy: bool,
 }
@@ -76,9 +77,14 @@ impl Tray {
                     .menu
                     .names
                     .iter()
-                    .eq(profiles.items.iter().map(|p| &p.name))
+                    .map(|(name, mode)| (name, *mode))
+                    .eq(profiles.items.iter().map(|p| (&p.name, p.mode)))
                 {
-                    state.menu.names = profiles.items.iter().map(|p| p.name.clone()).collect();
+                    state.menu.names = profiles
+                        .items
+                        .iter()
+                        .map(|p| (p.name.clone(), p.mode))
+                        .collect();
                 }
             }
         });
@@ -200,7 +206,7 @@ fn menu(hwnd: HWND) {
         AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
         if !profiles.names.is_empty() {
             AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, windows_sys::w!("Профили"));
-            for (i, name) in profiles.names.iter().enumerate() {
+            for (i, (name, mode)) in profiles.names.iter().enumerate() {
                 let mut flags = MF_STRING;
                 if i == profiles.active {
                     flags |= MF_CHECKED;
@@ -208,7 +214,10 @@ fn menu(hwnd: HWND) {
                 if profiles.busy {
                     flags |= MF_GRAYED;
                 }
-                let name = name.replace('&', "&&");
+                let mut name = name.replace('&', "&&");
+                if *mode == Mode::Exclude {
+                    name.push_str("  ·  Исключения");
+                }
                 let label = if i < 9 {
                     format!("&{}   {name}", i + 1)
                 } else {
@@ -363,9 +372,12 @@ fn desktop_exit(from_tray: bool) {
     let settings = folder.join("settings.json");
     let mut profiles = Profiles::default();
     profiles.create("Home & Office", false).unwrap();
+    profiles.current_mut().mode = Mode::Exclude;
     profiles.select(0).unwrap();
     std::fs::write(&settings, serde_json::to_vec(&profiles).unwrap()).unwrap();
-    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/vpn_aggregator.exe");
+    // Test the local release build rather than a potentially older distribution.
+    let exe =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn_aggregator.exe");
     let mut child = Isolated(
         Command::new(exe)
             .env("LOCALAPPDATA", dir.path())
@@ -421,7 +433,9 @@ fn desktop_exit(from_tray: bool) {
                 std::fs::read(&settings)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Profiles>(&b).ok())
-                    .is_some_and(|s| s.active == index)
+                    .is_some_and(|s| {
+                        s.active == index && s.current().mode == profiles.items[index].mode
+                    })
             });
             assert_eq!(IsWindowVisible(hwnd), 0);
             thread::sleep(Duration::from_millis(150));

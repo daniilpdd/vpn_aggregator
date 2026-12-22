@@ -30,14 +30,7 @@ impl Policy {
             policy.sources[usize::from(ip.is_ipv6())].get_or_insert(ip);
         }
         for &net in nets {
-            let index = usize::from(net.addr().is_ipv6());
-            if policy.sources[index].is_none() {
-                policy.unavailable.push(net);
-            } else {
-                policy.automatic_source[index] = true;
-                policy.full[index] |= net.prefix_len() == 0;
-                policy.routes.push((net, 0));
-            }
+            policy.push(net);
         }
         // A source-bound socket needs a route on its own interface even when
         // no global rule matches. Prefer the normal gateway for unbound sockets.
@@ -55,11 +48,44 @@ impl Policy {
         policy
     }
 
+    fn push(&mut self, net: IpNet) {
+        let index = usize::from(net.addr().is_ipv6());
+        if self.sources[index].is_none() {
+            self.unavailable.push(net);
+        } else {
+            self.automatic_source[index] = true;
+            self.full[index] |= net.prefix_len() == 0;
+            self.routes.push((net, 0));
+        }
+    }
+
+    pub fn excluding(addresses: &[IpNet], allowed: &[IpNet], excluded: &[IpNet]) -> Self {
+        // Do not install an apps-only fallback route: it would recapture holes
+        // when the ordinary gateway disappears. The peer's AllowedIPs stay intact.
+        let mut policy = Self::compile(addresses, &[], false);
+        crate::routes::difference(allowed, excluded, |net| policy.push(net));
+        // Keep default-route DNS and metric for families split by exclusions.
+        for net in allowed.iter().filter(|n| n.prefix_len() == 0) {
+            let i = usize::from(net.addr().is_ipv6());
+            policy.full[i] = policy.automatic_source[i];
+        }
+        policy
+    }
+
     // Prepare settings for review. Only install() writes anything to Windows.
-    pub fn profile_settings(&mut self, wg: &super::WireGuard, supported: bool) -> String {
+    pub fn profile_settings(
+        &mut self,
+        wg: &super::WireGuard,
+        supported: bool,
+        excluded: &[IpNet],
+    ) -> String {
         let family = |index: usize| {
             if self.full[index] {
-                "маршрут по умолчанию через VPN"
+                if excluded.is_empty() {
+                    "маршрут по умолчанию через VPN"
+                } else {
+                    "через VPN за вычетом исключений"
+                }
             } else if self.automatic_source[index] {
                 "через VPN только сети из AllowedIPs"
             } else if self
@@ -80,6 +106,7 @@ impl Policy {
             .filter(|ip| {
                 self.full[usize::from(ip.is_ipv6())]
                     && !wg.address.iter().any(|net| net.addr() == *ip)
+                    && !crate::routes::contains(excluded, *ip)
             })
             .collect::<Vec<_>>();
         if !self.full.contains(&true) {
@@ -137,6 +164,14 @@ impl Policy {
         // A LAN prefix may otherwise win over /0 for a private VPN resolver.
         // Each resolver is already covered by its family's confirmed /0.
         for &ip in &self.dns {
+            // Profile routes have no apps-only fallback, so remain ordered.
+            if self
+                .routes
+                .binary_search_by_key(&IpNet::from(ip), |&(net, _)| net)
+                .is_ok()
+            {
+                continue;
+            }
             let row = route(luid, IpNet::from(ip), 0);
             win_code(unsafe { CreateIpForwardEntry2(&row) })
                 .context("Создание маршрута к DNS WireGuard")?;
@@ -173,7 +208,7 @@ fn setup(luid: NET_LUID_LH, ip: IpAddr, mtu: u16, full: bool) -> Result<()> {
         .context("Установка MTU и метрики WireGuardNT")
 }
 
-fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
+pub(super) fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
     let mut result = SOCKADDR_INET::default();
     match ip {
         IpAddr::V4(a) => {

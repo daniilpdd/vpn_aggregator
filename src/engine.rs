@@ -1,3 +1,4 @@
+mod direct;
 mod dns;
 mod driver;
 mod interface;
@@ -5,7 +6,7 @@ mod nt;
 mod wfp;
 
 use crate::{
-    routes::{List, Settings},
+    routes::{List, Mode, Settings},
     stats::Stats,
     windows,
     wireguard::{self, WireGuard},
@@ -69,6 +70,7 @@ pub struct Plan {
     resolved: Option<SocketAddr>,
     wg: WireGuard,
     apps: Vec<String>,
+    direct_apps: bool,
     policy: Policy,
     profile_routes: Option<List>,
     pub profile_summary: Option<String>,
@@ -96,26 +98,46 @@ fn warning(policy: &Policy, wg: &WireGuard, apps: bool) -> Option<&'static str> 
 fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
     let wg = wireguard::parse(profile)?;
     let explicit = settings.has_rules();
-    let nets = if explicit {
-        settings.networks()
-    } else {
-        wg.peer.allowed_ips.clone()
-    };
+    let inverse = explicit && settings.mode == Mode::Exclude;
+    let selected = settings.networks();
     let apps = settings.apps.clone();
-    ensure!(
-        !nets.is_empty() || !apps.is_empty(),
-        "Добавьте список или приложение"
-    );
-    let mut policy = Policy::compile(&wg.address, &nets, !apps.is_empty());
+    let mut policy = if inverse {
+        let policy = Policy::excluding(&wg.address, &wg.peer.allowed_ips, &selected);
+        ensure!(
+            !policy.routes.is_empty(),
+            "После вычета исключений у VPN нет доступных сетей. Проверьте списки, Address и AllowedIPs."
+        );
+        policy
+    } else if explicit {
+        Policy::compile(&wg.address, &selected, !apps.is_empty())
+    } else {
+        Policy::compile(&wg.address, &wg.peer.allowed_ips, false)
+    };
     ensure!(
         !policy.routes.is_empty(),
         "В Address нет семейства IP выбранных сетей. Проверьте профиль и списки."
     );
-    let warning = warning(&policy, &wg, !apps.is_empty());
-    let profile_summary = (!explicit).then(|| policy.profile_settings(&wg, dns::supported()));
+    let warning = if inverse {
+        (!policy.unavailable.is_empty()).then_some(
+            "В Address нет семейства IP для части сетей. В них доступны только исключения.",
+        )
+    } else {
+        warning(&policy, &wg, !apps.is_empty())
+    };
+    let profile_summary = (!explicit || inverse).then(|| {
+        let summary = policy.profile_settings(&wg, dns::supported(), &selected);
+        if inverse {
+            format!(
+                "Исключения. Напрямую по приложению или IP. Маршрутов VPN — {}.\n{summary}",
+                policy.routes.len()
+            )
+        } else {
+            summary
+        }
+    });
     let profile_routes = (!explicit).then(|| List {
         name: "AllowedIPs".into(),
-        nets: nets.into(),
+        nets: wg.peer.allowed_ips.clone().into(),
         disabled: false,
         query: None,
     });
@@ -123,6 +145,7 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         profile_id: Sha256::digest(profile.as_bytes()).into(),
         resolved: None,
         wg,
+        direct_apps: inverse && !apps.is_empty(),
         apps,
         policy,
         profile_routes,
@@ -160,6 +183,9 @@ impl Plan {
     pub fn prepare_switch(mut self) -> Result<Self> {
         if !self.apps.is_empty() {
             driver::check_installed()?;
+        }
+        if self.direct_apps {
+            direct::gateways()?;
         }
         self.resolved = Some(self.endpoint()?);
         Ok(self)
@@ -211,15 +237,24 @@ impl Plan {
             Some(addr) => addr,
             None => self.endpoint()?,
         };
+        let direct = if self.direct_apps {
+            Some(direct::gateways()?)
+        } else {
+            None
+        };
         if !self.apps.is_empty() {
             driver::start()?;
         }
         let adapter = nt::Adapter::create(&self.wg, endpoint)?;
         self.policy
             .install(adapter.luid, &self.wg.address, self.wg.mtu)?;
-        let filters =
-            wfp::Filters::activate(&self.policy, &self.apps, unsafe { adapter.luid.Value })
-                .context("Не удалось применить правила WFP")?;
+        let filters = wfp::Filters::activate(
+            &self.policy,
+            &self.apps,
+            unsafe { adapter.luid.Value },
+            direct,
+        )
+        .context("Не удалось применить правила WFP")?;
         adapter.up()?;
         for _ in 0..50 {
             if windows::tunnel_up(adapter.luid) {
@@ -448,7 +483,7 @@ mod tests {
         let test = |profile: &str, supported| {
             let wg = wireguard::parse(profile).unwrap();
             let mut policy = Policy::compile(&wg.address, &wg.peer.allowed_ips, false);
-            let summary = policy.profile_settings(&wg, supported);
+            let summary = policy.profile_settings(&wg, supported, &[]);
             (policy, summary)
         };
         let (both, _) = test(&dual, true);
@@ -498,6 +533,98 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_combine_app_text_and_bgp_without_widening_allowed_ips() {
+        let mut settings = Settings {
+            mode: Mode::Exclude,
+            ..Default::default()
+        };
+        assert!(
+            compile(&settings, SAMPLE)
+                .unwrap()
+                .profile_routes()
+                .is_some()
+        );
+        settings
+            .lists
+            .push(import(&b"192.0.2.0/25 2001:db8::1"[..], "text".into()).unwrap());
+        let mut bgp = import(&b"192.0.2.200"[..], "peer".into()).unwrap();
+        bgp.query = Some("refilter".into());
+        settings.upsert_bgp(bgp);
+        let only_ips = compile(&settings, SAMPLE).unwrap();
+        assert!(!only_ips.direct_apps && only_ips.apps.is_empty());
+        assert!(only_ips.profile_routes().is_none());
+        settings.add_app(r"C:\Test.exe".into());
+        let plan = compile(&settings, SAMPLE).unwrap();
+        assert!(plan.direct_apps);
+        assert_eq!(plan.policy.routes, only_ips.policy.routes);
+        assert_eq!(
+            plan.wg.peer.allowed_ips,
+            wireguard::parse(SAMPLE).unwrap().peer.allowed_ips
+        );
+        assert!(plan.policy.routes.iter().all(|(_, cost)| *cost == 0));
+        assert_eq!(plan.policy.restrict_dns, dns::supported());
+        let via = |p: &Plan, ip: &str| {
+            let ip = ip.parse::<std::net::IpAddr>().unwrap();
+            p.policy.routes.iter().any(|(net, _)| net.contains(&ip))
+        };
+        for ip in ["192.0.2.127", "192.0.2.200", "2001:db8::1"] {
+            assert!(!via(&plan, ip));
+        }
+        for ip in ["192.0.2.128", "192.0.2.201", "2001:db8::2", "1.1.1.1"] {
+            assert!(via(&plan, ip));
+        }
+        settings.lists[1].disabled = true;
+        let partial = SAMPLE.replace("0.0.0.0/0, ::/0", "192.0.2.0/24");
+        let plan = compile(&settings, &partial).unwrap();
+        assert!(via(&plan, "192.0.2.200"));
+        assert!(!via(&plan, "192.0.2.7") && !via(&plan, "192.0.3.1"));
+        assert!(plan.policy.dns.is_empty());
+        settings.lists[0].disabled = true;
+        let apps = compile(&settings, SAMPLE).unwrap();
+        assert!(apps.direct_apps);
+        assert_eq!(apps.policy.routes.len(), 2);
+        assert!(
+            apps.policy
+                .routes
+                .iter()
+                .all(|(net, m)| net.prefix_len() == 0 && *m == 0)
+        );
+    }
+
+    #[test]
+    fn exclusions_do_not_restore_excluded_dns_or_block_excluded_unavailable_ips() {
+        let mut s = Settings {
+            mode: Mode::Exclude,
+            ..Default::default()
+        };
+        s.lists
+            .push(import(&b"1.1.1.1 2001:db8::/32"[..], "exceptions".into()).unwrap());
+        let v4 = SAMPLE.replace(", fd21::2/128", "");
+        let plan = compile(&s, &v4).unwrap();
+        assert!(plan.policy.dns.is_empty() && !plan.policy.restrict_dns);
+        assert!(!plan.policy.unavailable.is_empty());
+        assert!(!crate::routes::contains(
+            &plan.policy.unavailable,
+            "2001:db8::1".parse().unwrap()
+        ));
+        assert!(crate::routes::contains(
+            &plan.policy.unavailable,
+            "2001:db9::1".parse().unwrap()
+        ));
+        s.lists
+            .push(import(&b"0.0.0.0/0"[..], "all v4".into()).unwrap());
+        assert!(compile(&s, &v4).is_err());
+        assert!(
+            compile(&s, SAMPLE)
+                .unwrap()
+                .policy
+                .routes
+                .iter()
+                .all(|(net, _)| net.addr().is_ipv6())
+        );
+    }
+
+    #[test]
     fn separate_or_rules_and_default_direct() {
         let mut settings = Settings::default();
         settings
@@ -543,6 +670,8 @@ mod tests {
         assert!(prepare(&settings)?.profile_routes().is_some());
         settings.add_app(env::current_exe()?.to_string_lossy().into_owned());
         assert!(prepare(&settings)?.profile_routes().is_none());
+        settings.mode = Mode::Exclude;
+        assert!(prepare(&settings)?.direct_apps);
         Ok(())
     }
 

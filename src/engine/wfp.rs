@@ -1,6 +1,7 @@
 //! Dynamic WFP session. Only the signed callout driver changes socket bindings.
 //! The Rust process adds policy objects, never handles individual packets.
 use super::{
+    direct::{Binding, Bindings},
     interface::Policy,
     nt::{family, put_ip},
     win_code,
@@ -25,6 +26,21 @@ const AUTH: [GUID; 2] = [
     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
 ];
+
+enum Action {
+    Redirect(GUID, GUID),
+    BlockNetwork,
+    AllowDirectApp,
+    BlockInterface,
+}
+
+fn bindings(policy: &Policy, luid: u64, direct: Option<Bindings>) -> Bindings {
+    direct.unwrap_or_else(|| {
+        policy
+            .sources
+            .map(|addr| addr.map(|ip| Binding { ip, luid }))
+    })
+}
 // Public ABI of ProtonVPN.CalloutDriver, see the pinned upstream Public.h.
 const REDIRECT: [[(GUID, GUID); 2]; 2] = [
     [
@@ -126,7 +142,12 @@ impl Filters {
         Self(ptr::null_mut(), Some(close))
     }
 
-    pub fn activate(policy: &Policy, apps: &[String], luid: u64) -> Result<Option<Self>> {
+    pub fn activate(
+        policy: &Policy,
+        apps: &[String],
+        luid: u64,
+        direct: Option<Bindings>,
+    ) -> Result<Option<Self>> {
         if apps.is_empty() && policy.unavailable.is_empty() && !policy.restrict_dns {
             return Ok(None);
         }
@@ -156,15 +177,22 @@ impl Filters {
             };
             win_code(FwpmSubLayerAdd0(handle, &layer, ptr::null_mut()))?;
             if !apps.is_empty() {
-                for (index, addr) in policy.sources.iter().enumerate() {
-                    if let Some(ip) = addr {
-                        filters.register(index, *ip)?;
+                let targets = bindings(policy, luid, direct);
+                let mut bypass_block = [false; 2];
+                if direct.is_some() {
+                    for net in &policy.unavailable {
+                        bypass_block[usize::from(net.addr().is_ipv6())] = true;
+                    }
+                }
+                for (index, target) in targets.iter().enumerate() {
+                    if let Some(target) = target {
+                        filters.register(index, target.ip)?;
                     }
                 }
                 for app in apps {
                     let id = app_id(app)?;
                     filters
-                        .application(policy, &id, luid)
+                        .application(targets, &id, bypass_block)
                         .with_context(|| format!("Фильтры приложения {app}"))?;
                 }
             }
@@ -180,7 +208,7 @@ impl Filters {
                     FWP_CONDITION_VALUE0_0 { uint16: 53 },
                 );
                 for layer in AUTH {
-                    filters.block_other_interfaces(layer, port, luid)?;
+                    filters.block_other_interfaces(layer, port, Some(luid))?;
                 }
             }
             win_code(FwpmTransactionCommit0(handle))?;
@@ -246,24 +274,34 @@ impl Filters {
 
     fn application(
         &self,
-        policy: &Policy,
+        targets: Bindings,
         id: &Allocation<FWP_BYTE_BLOB>,
-        luid: u64,
+        bypass_block: [bool; 2],
     ) -> Result<()> {
         let app = condition(
             FWPM_CONDITION_ALE_APP_ID,
             FWP_BYTE_BLOB_TYPE,
             FWP_CONDITION_VALUE0_0 { byteBlob: id.0 },
         );
-        for (index, source) in policy.sources.iter().enumerate() {
-            if source.is_some() {
+        for (index, target) in targets.into_iter().enumerate() {
+            if let Some(binding) = target {
                 for (layer, key) in REDIRECT[index] {
-                    self.add(layer, &mut [app], Some((key, CONTEXT[index])))?;
+                    self.add(layer, &mut [app], Action::Redirect(key, CONTEXT[index]))?;
+                }
+                if bypass_block[index] {
+                    // This family has routes but no tunnel address. Only the
+                    // explicitly excluded program on its direct link may pass.
+                    let mut link = binding.luid;
+                    let local = condition(
+                        FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                        FWP_UINT64,
+                        FWP_CONDITION_VALUE0_0 { uint64: &mut link },
+                    );
+                    self.add(AUTH[index], &mut [app, local], Action::AllowDirectApp)?;
                 }
             }
-            // Do not silently fall back to a physical adapter if a binding
-            // was skipped or the profile lacks this address family.
-            self.block_other_interfaces(AUTH[index], app, luid)?;
+            // Never silently fall back to the opposite path for a missing family.
+            self.block_other_interfaces(AUTH[index], app, target.map(|b| b.luid))?;
         }
         Ok(())
     }
@@ -272,14 +310,8 @@ impl Filters {
         &self,
         layer: GUID,
         scope: FWPM_FILTER_CONDITION0,
-        mut luid: u64,
+        luid: Option<u64>,
     ) -> Result<()> {
-        let mut other = condition(
-            FWPM_CONDITION_IP_LOCAL_INTERFACE,
-            FWP_UINT64,
-            FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
-        );
-        other.matchType = FWP_MATCH_NOT_EQUAL;
         let mut external = condition(
             FWPM_CONDITION_FLAGS,
             FWP_UINT32,
@@ -288,7 +320,17 @@ impl Filters {
             },
         );
         external.matchType = FWP_MATCH_FLAGS_NONE_SET;
-        self.add(layer, &mut [scope, other, external], None)
+        if let Some(mut luid) = luid {
+            let mut other = condition(
+                FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                FWP_UINT64,
+                FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
+            );
+            other.matchType = FWP_MATCH_NOT_EQUAL;
+            self.add(layer, &mut [scope, other, external], Action::BlockInterface)
+        } else {
+            self.add(layer, &mut [scope, external], Action::BlockInterface)
+        }
     }
 
     fn block_net(&self, net: IpNet) -> Result<()> {
@@ -331,14 +373,14 @@ impl Filters {
             },
         );
         external.matchType = FWP_MATCH_FLAGS_NONE_SET;
-        self.add(AUTH[index], &mut [remote, external], None)
+        self.add(AUTH[index], &mut [remote, external], Action::BlockNetwork)
     }
 
     fn add(
         &self,
         layer: GUID,
         conditions: &mut [FWPM_FILTER_CONDITION0],
-        redirect: Option<(GUID, GUID)>,
+        action: Action,
     ) -> Result<()> {
         let mut filter = FWPM_FILTER0 {
             displayData: display(),
@@ -348,11 +390,22 @@ impl Filters {
             filterCondition: conditions.as_mut_ptr(),
             ..Default::default()
         };
-        if let Some((key, context)) = redirect {
+        // Explicit WFP weight ranges within our own dynamic sublayer.
+        // DNS / wrong link > direct app exception > unavailable family.
+        filter.weight.r#type = FWP_UINT8;
+        filter.weight.Anonymous.uint8 = match action {
+            Action::BlockNetwork => 1,
+            Action::AllowDirectApp => 2,
+            Action::BlockInterface => 3,
+            Action::Redirect(..) => 4,
+        };
+        if let Action::Redirect(key, context) = action {
             filter.flags = FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT;
             filter.Anonymous.providerContextKey = context;
             filter.action.r#type = FWP_ACTION_CALLOUT_TERMINATING;
             filter.action.Anonymous.calloutKey = key;
+        } else if matches!(action, Action::AllowDirectApp) {
+            filter.action.r#type = FWP_ACTION_PERMIT;
         } else {
             filter.action.r#type = FWP_ACTION_BLOCK;
         }
@@ -363,6 +416,25 @@ impl Filters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_bindings_replace_both_tunnel_targets_without_fallback() {
+        let addresses = [
+            "10.0.0.2/32".parse().unwrap(),
+            "fd00::2/128".parse().unwrap(),
+        ];
+        let policy = Policy::compile(&addresses, &[], false);
+        let via_vpn = bindings(&policy, 8, None);
+        assert_eq!(via_vpn[1].unwrap().luid, 8);
+        assert_eq!(via_vpn[0].unwrap().ip, addresses[0].addr());
+        let direct = [
+            Some(Binding {
+                ip: "192.0.2.7".parse().unwrap(),
+                luid: 17,
+            }),
+            None,
+        ];
+        assert_eq!(bindings(&policy, 8, Some(direct)), direct);
+    }
     #[test]
     fn context_abi() {
         let v4 = redirect_data("192.0.2.1".parse().unwrap());

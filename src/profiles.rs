@@ -9,13 +9,15 @@ use std::{
 use vpn_aggregator::{
     bgp::peer::Peer,
     config::Config,
-    routes::{self, List, Settings},
+    routes::{self, List, Mode, Settings},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Named {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Mode::is_selective")]
+    pub mode: Mode,
     pub profile: Option<Config>,
     pub apps: Vec<String>,
     pub enabled: BTreeSet<u64>,
@@ -70,6 +72,7 @@ impl Default for Profiles {
             active: 0,
             items: vec![Named {
                 name: "Основной".into(),
+                mode: Mode::Selective,
                 profile: None,
                 apps: vec![],
                 enabled: BTreeSet::new(),
@@ -103,6 +106,7 @@ impl Profiles {
 
     pub fn rules(&self) -> Settings {
         Settings {
+            mode: self.current().mode,
             profile: self.current().profile.clone(),
             apps: self.current().apps.clone(),
             lists: self
@@ -268,6 +272,7 @@ impl Profiles {
         for (index, (name, rules)) in old.into_iter().enumerate() {
             let mut profile = Named {
                 name,
+                mode: rules.mode,
                 profile: rules.profile,
                 apps: rules.apps,
                 enabled: BTreeSet::new(),
@@ -308,6 +313,7 @@ impl Profiles {
         let mut item = self.current().clone();
         item.name = name.trim().into();
         if !copy {
+            item.mode = Mode::Selective;
             item.enabled.clear();
             item.apps.clear();
         }
@@ -352,6 +358,39 @@ mod tests {
         l.query = query;
         l
     }
+    #[test]
+    fn modes_round_trip_and_share_updated_sources_without_sharing_switches() {
+        let mut p: Profiles = serde_json::from_str(
+            r#"{"active":0,"items":[{"name":"old","profile":null,"apps":[],"enabled":[]}],"catalog":[]}"#
+        ).unwrap();
+        assert_eq!(p.rules().mode, Mode::Selective);
+        assert!(!serde_json::to_string(&p).unwrap().contains("\"mode\""));
+        let id = p
+            .add_list(list("192.0.2.1", Some("refilter".into())))
+            .unwrap();
+        p.create("direct", true).unwrap();
+        p.current_mut().mode = Mode::Exclude;
+        p.current_mut().apps.push("test.exe".into());
+        p.create("clone", true).unwrap();
+        p.toggle(id, false).unwrap();
+        p.upsert_bgp(list("192.0.2.2", Some("refilter".into())))
+            .unwrap();
+        let mut p: Profiles = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.rules().mode, Mode::Exclude);
+        assert!(!p.enabled(id));
+        assert_eq!(p.rules().apps, ["test.exe"]);
+        p.create("fresh", false).unwrap();
+        assert_eq!(p.rules().mode, Mode::Selective);
+        assert!(!p.has_rules());
+        for (i, mode) in [(0, Mode::Selective), (1, Mode::Exclude)] {
+            p.select(i).unwrap();
+            assert_eq!(p.rules().mode, mode);
+            assert!(p.matches_ip("192.0.2.2".parse().unwrap()));
+            assert!(!p.matches_ip("192.0.2.1".parse().unwrap()));
+        }
+    }
+
     #[test]
     fn sharing_keeps_per_profile_rules_and_apps() {
         let mut p = Profiles::default();
