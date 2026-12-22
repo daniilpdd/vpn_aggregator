@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
     net::IpAddr,
-    path::PathBuf,
     sync::Arc,
 };
 use vpn_aggregator::{
     bgp::peer::Peer,
+    config::Config,
     routes::{self, List, Settings},
 };
 
@@ -16,7 +16,7 @@ use vpn_aggregator::{
 #[serde(deny_unknown_fields)]
 pub struct Named {
     pub name: String,
-    pub profile: Option<PathBuf>,
+    pub profile: Option<Config>,
     pub apps: Vec<String>,
     pub enabled: BTreeSet<u64>,
 }
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn sharing_keeps_per_profile_rules_and_apps() {
         let mut p = Profiles::default();
-        p.current_mut().profile = Some("test.conf".into());
+        p.current_mut().profile = Some(Config::Legacy("test.conf".into()));
         p.current_mut().apps.push("one.exe".into());
         let first = p.add_list(list("192.0.2.1", None)).unwrap();
         p.create(" Дом ", true).unwrap();

@@ -1,7 +1,8 @@
+use crate::config::Config;
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::{io::BufRead, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{io::BufRead, net::IpAddr, sync::Arc};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct List {
@@ -14,7 +15,7 @@ pub struct List {
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Settings {
-    pub profile: Option<PathBuf>,
+    pub profile: Option<Config>,
     pub lists: Vec<List>,
     pub apps: Vec<String>,
 }

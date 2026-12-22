@@ -1,4 +1,5 @@
 pub mod bgp;
+pub mod config;
 pub mod engine;
 pub mod routes;
 pub mod stats;
