@@ -22,7 +22,7 @@ use vpn_aggregator::{
     bgp,
     config::Config,
     engine::{self, Session},
-    routes::{self, List},
+    routes::{self, List, Mode},
     windows,
 };
 
@@ -636,13 +636,42 @@ impl App {
                     .truncate()
                     .show_ui(ui, |ui| {
                         for (i, p) in self.settings.items.iter().enumerate() {
-                            ui.selectable_value(&mut selected, i, &p.name);
+                            let name = if p.mode == Mode::Exclude {
+                                format!("{}  ·  Исключения", p.name)
+                            } else {
+                                p.name.clone()
+                            };
+                            ui.selectable_value(&mut selected, i, name);
                         }
                     });
             });
         });
         if selected != self.settings.active {
             self.select_profile(ui.ctx(), selected);
+        }
+        let current = self.settings.current().mode;
+        let mut mode = current;
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Режим");
+            ui.add_enabled_ui(self.session.is_none() && self.task.is_none(), |ui| {
+                ui.selectable_value(&mut mode, Mode::Selective, "Выборочный");
+                ui.selectable_value(&mut mode, Mode::Exclude, "Исключения");
+            })
+            .response
+            .on_disabled_hover_text("Чтобы изменить режим, отключите VPN.");
+        });
+        if mode != current {
+            self.edit(ui, move |p| {
+                if mode == Mode::Exclude && p.items.iter().all(|item| item.mode.is_selective()) {
+                    store::backup_before_exclusions()?;
+                }
+                p.current_mut().mode = mode;
+                Ok(match mode {
+                    Mode::Exclude => "Выбранные приложения и сети пойдут напрямую.",
+                    Mode::Selective => "Выбранные приложения и сети пойдут через VPN.",
+                }
+                .into())
+            });
         }
     }
 
@@ -702,7 +731,7 @@ impl App {
             });
             label(
                 ui,
-                "Новый профиль наследует конфигурацию WireGuard. При копировании также сохраняются переключатели и выбор приложений.",
+                "Новый профиль наследует конфигурацию WireGuard. При копировании сохраняются также режим, списки и приложения.",
             );
             if self.settings.items.len() > 1 {
                 ui.separator();
@@ -735,6 +764,7 @@ impl App {
 
     fn dashboard(&mut self, ui: &mut Ui) {
         let active = self.session.is_some();
+        let inverse = self.settings.current().mode == Mode::Exclude;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 title(ui, "WireGuard");
@@ -835,7 +865,14 @@ impl App {
         ui.add_space(4.);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                title(ui, "Через VPN");
+                title(
+                    ui,
+                    if inverse {
+                        "Напрямую, в обход VPN"
+                    } else {
+                        "Через VPN"
+                    },
+                );
                 if !active {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if secondary(ui, "Re:filter и BGP") {
@@ -848,11 +885,18 @@ impl App {
             });
             label(
                 ui,
-                if self.settings.has_rules() {
-                    "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую. DNS остаётся системным."
+                if let Some(summary) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.profile_summary.as_deref())
+                {
+                    summary
+                } else if !self.settings.has_rules() {
+                    "Нет активных правил. При подключении потребуется подтверждение сетей из AllowedIPs."
+                } else if inverse {
+                    "Совпадение по IP или приложению отправит соединение напрямую. Остальные адреса из AllowedIPs пойдут через VPN."
                 } else {
-                    self.session.as_ref().and_then(|s| s.profile_summary.as_deref())
-                        .unwrap_or("Нет активных правил. Включите список, добавьте приложение или подтвердите сети из AllowedIPs при подключении.")
+                    "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую. DNS остаётся системным."
                 },
             );
             for (page, name, n) in [
@@ -894,6 +938,8 @@ impl App {
                 );
                 if !self.test_ip.trim().is_empty() {
                     let result = match self.test_ip.trim().parse::<IpAddr>() {
+                        Ok(ip) if inverse && self.settings.matches_ip(ip) => "Напрямую",
+                        Ok(_) if inverse => "По AllowedIPs, если приложение не исключено",
                         Ok(ip) if self.settings.matches_ip(ip) => "Через VPN",
                         Ok(_) => "Напрямую, если приложение не выбрано",
                         Err(_) => "Введите IPv4 или IPv6",
@@ -996,6 +1042,12 @@ impl App {
             "Общие списки и серверы"
         };
         title(ui, heading);
+        if self.settings.current().mode == Mode::Exclude {
+            label(
+                ui,
+                "Исключения. Включённые сети доступны напрямую из любых программ.",
+            );
+        }
         label(
             ui,
             format!(
@@ -1305,6 +1357,12 @@ impl App {
 
     fn bgp(&mut self, ui: &mut Ui) {
         let editable = self.session.is_none();
+        if self.settings.current().mode == Mode::Exclude {
+            label(
+                ui,
+                "Исключения. Адреса из включённых источников пойдут напрямую.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             for (source, text) in [
                 (Source::Refilter, "Re:filter"),
@@ -1423,7 +1481,14 @@ impl App {
         }
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                title(ui, "Через WireGuard");
+                title(
+                    ui,
+                    if self.settings.current().mode == Mode::Exclude {
+                        "Напрямую, в обход VPN"
+                    } else {
+                        "Через WireGuard"
+                    },
+                );
                 if editable {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if secondary(ui, "Выбрать .exe")
@@ -1636,6 +1701,47 @@ impl eframe::App for App {
                     || self.switching.is_some(),
             );
         }
+    }
+}
+
+#[test]
+fn exclusion_screens_show_the_direct_path_and_ip_match() {
+    let ctx = Context::default();
+    theme(&ctx);
+    let mut app = App::default();
+    app.settings.current_mut().mode = Mode::Exclude;
+    app.settings
+        .add_list(routes::import(&b"192.0.2.0/24"[..], "test".into()).unwrap())
+        .unwrap();
+    app.test_ip = "192.0.2.3".into();
+    for (page, caption) in [
+        (0, "Напрямую"),
+        (1, "Исключения. Включённые сети"),
+        (2, "Исключения. Адреса"),
+        (3, "Напрямую, в обход VPN"),
+        (4, "Исключения"),
+    ] {
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 1200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| match page {
+                    0 => app.dashboard(ui),
+                    1 => app.lists(ui),
+                    2 => app.bgp(ui),
+                    3 => app.apps(ui),
+                    _ => app.profiles(ui),
+                });
+            },
+        );
+        let visible = output.shapes.iter().any(|s| match &s.shape {
+            Shape::Text(t) if page == 0 => t.galley.text() == caption,
+            Shape::Text(t) => t.galley.text().starts_with(caption),
+            _ => false,
+        });
+        assert!(visible, "page {page}");
     }
 }
 

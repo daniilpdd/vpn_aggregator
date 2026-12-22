@@ -4,6 +4,20 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{io::BufRead, net::IpAddr, sync::Arc};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Selective,
+    Exclude,
+}
+
+impl Mode {
+    pub fn is_selective(&self) -> bool {
+        *self == Self::Selective
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct List {
     pub name: String,
@@ -15,6 +29,8 @@ pub struct List {
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "Mode::is_selective")]
+    pub mode: Mode,
     pub profile: Option<Config>,
     pub lists: Vec<List>,
     pub apps: Vec<String>,
@@ -96,6 +112,52 @@ pub fn contains(nets: &[IpNet], ip: IpAddr) -> bool {
     end > 0 && nets[end - 1].contains(&ip)
 }
 
+// Both inputs are canonical, sorted and disjoint within each list (compact).
+// Visit only the gaps between excluded prefixes. A single cut can cover
+// multiple allowed prefixes, so advance it only after passing its last IP.
+pub(crate) fn difference(allowed: &[IpNet], mut excluded: &[IpNet], mut emit: impl FnMut(IpNet)) {
+    fn gap(first: IpAddr, last: IpAddr, emit: &mut impl FnMut(IpNet)) {
+        match (first, last) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                ipnet::Ipv4Subnets::new(a, b, 0).for_each(|n| emit(n.into()));
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                ipnet::Ipv6Subnets::new(a, b, 0).for_each(|n| emit(n.into()));
+            }
+            _ => unreachable!("a gap stays within one prefix"),
+        }
+    }
+    'prefix: for &net in allowed {
+        let mut start = net.addr();
+        let end = net.broadcast();
+        while let Some(cut) = excluded.first() {
+            if cut.addr() > end {
+                break;
+            }
+            if cut.broadcast() < start {
+                excluded = &excluded[1..];
+                continue;
+            }
+            if start < cut.addr() {
+                let before = match cut.addr() {
+                    IpAddr::V4(a) => IpAddr::V4((u32::from(a) - 1).into()),
+                    IpAddr::V6(a) => IpAddr::V6((u128::from(a) - 1).into()),
+                };
+                gap(start, before, &mut emit);
+            }
+            if cut.broadcast() >= end {
+                continue 'prefix;
+            }
+            start = match cut.broadcast() {
+                IpAddr::V4(a) => IpAddr::V4((u32::from(a) + 1).into()),
+                IpAddr::V6(a) => IpAddr::V6((u128::from(a) + 1).into()),
+            };
+            excluded = &excluded[1..];
+        }
+        gap(start, end, &mut emit);
+    }
+}
+
 pub fn import(mut reader: impl BufRead, name: String) -> Result<List> {
     let mut line = String::new();
     let mut count = 0usize;
@@ -133,6 +195,74 @@ pub fn import(mut reader: impl BufRead, name: String) -> Result<List> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subtract(allowed: &str, excluded: &str) -> Vec<IpNet> {
+        let parse = |s: &str| compact(s.split_whitespace().map(|n| network(n).unwrap()).collect());
+        let mut result = Vec::new();
+        difference(&parse(allowed), &parse(excluded), |n| result.push(n));
+        assert_eq!(compact(result.clone()), result);
+        result
+    }
+
+    #[test]
+    fn exclusions_cover_boundaries_and_disjoint_allowed_ranges() {
+        let all = "0.0.0.0/0 ::/0";
+        assert!(subtract(all, all).is_empty());
+        let edges = subtract(
+            all,
+            "0.0.0.0 255.255.255.255 :: ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        );
+        for ip in [
+            "0.0.0.0",
+            "255.255.255.255",
+            "::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!contains(&edges, ip.parse().unwrap()));
+        }
+        for ip in [
+            "0.0.0.1",
+            "255.255.255.254",
+            "::1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+        ] {
+            assert!(contains(&edges, ip.parse().unwrap()));
+        }
+        let ranges = subtract(
+            "10.1.0.0/16 10.3.0.0/16 192.0.2.0/24 2001:db8::/126",
+            "10.0.0.0/8 192.0.2.0/25 192.0.2.7 203.0.113.1 2001:db8::2/127",
+        );
+        assert_eq!(
+            ranges,
+            [
+                network("192.0.2.128/25").unwrap(),
+                network("2001:db8::/127").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn all_hole_patterns_in_small_networks_are_exact() {
+        for mask in 0u16..=255 {
+            let mut cuts = Vec::new();
+            for i in 0..8 {
+                if mask & (1 << i) != 0 {
+                    cuts.push(format!("192.0.2.{i}"));
+                    cuts.push(format!("2001:db8::{i}"));
+                }
+            }
+            let routes = subtract("192.0.2.0/29 2001:db8::/125", &cuts.join(" "));
+            for i in 0..=8 {
+                for ip in [format!("192.0.2.{i}"), format!("2001:db8::{i}")] {
+                    assert_eq!(
+                        contains(&routes, ip.parse().unwrap()),
+                        i < 8 && mask & (1 << i) == 0
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn disabled_lists_survive_refresh_and_do_not_route() {
         let mut s: Settings = serde_json::from_str(r#"{"profile":null,"lists":[{"name":"old","query":"AS123","nets":["192.0.2.0/24"]}],"apps":[]}"#).unwrap();

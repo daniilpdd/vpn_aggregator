@@ -38,7 +38,7 @@ fn read(file: &Path) -> Result<Profiles> {
         }
     }
     if changed {
-        backup(file)?;
+        backup(file, "settings-before-0.4-")?;
         write(file, &profiles)?;
     }
     Ok(profiles)
@@ -69,15 +69,35 @@ fn read_previous(file: &Path) -> Result<Profiles> {
     }
 }
 
-fn backup(file: &Path) -> Result<()> {
+fn backup(file: &Path, prefix: &str) -> Result<()> {
     let mut backup = tempfile::Builder::new()
-        .prefix("settings-before-0.4-")
+        .prefix(prefix)
         .suffix(".json")
         .tempfile_in(file.parent().context("Нет каталога настроек")?)?;
     std::io::copy(&mut File::open(file)?, backup.as_file_mut())?;
     backup.as_file().sync_all()?;
     backup.keep()?;
     Ok(())
+}
+
+// 0.5.1 rejects unknown fields. Keep one snapshot from before the first
+// opt-in, without copying a potentially large catalog on every mode change.
+pub fn backup_before_exclusions() -> Result<()> {
+    snapshot_before_exclusions(&path()?)
+}
+
+fn snapshot_before_exclusions(file: &Path) -> Result<()> {
+    if !file.try_exists()? {
+        return Ok(());
+    }
+    let prefix = "settings-before-exclusions-";
+    for entry in fs::read_dir(file.parent().context("Нет каталога настроек")?)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(prefix) && entry.file_type()?.is_file() {
+            return Ok(());
+        }
+    }
+    backup(file, prefix)
 }
 
 fn write(file: &Path, settings: &Profiles) -> Result<()> {
@@ -101,6 +121,28 @@ pub fn load() -> Result<Profiles> {
 
 pub fn save(settings: &Profiles) -> Result<()> {
     write(&path()?, settings).context("Не удалось сохранить настройки")
+}
+
+#[test]
+fn enabling_exclusions_keeps_one_compatible_snapshot() {
+    use vpn_aggregator::routes::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let mut profiles = Profiles::default();
+    write(&file, &profiles).unwrap();
+    let old = fs::read(&file).unwrap();
+    snapshot_before_exclusions(&file).unwrap();
+    profiles.current_mut().mode = Mode::Exclude;
+    write(&file, &profiles).unwrap();
+    snapshot_before_exclusions(&file).unwrap();
+    let copies = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| *p != file)
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1);
+    assert!(fs::read(&copies[0]).unwrap() == old);
+    assert_eq!(read(&file).unwrap().rules().mode, Mode::Exclude);
 }
 
 #[test]
