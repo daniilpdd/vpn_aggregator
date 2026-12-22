@@ -181,6 +181,18 @@ impl Plan {
                 }
                 adapter.snapshot()
             },
+            |(mut filters, mut adapter, reservation)| {
+                // Stop transport first. Always release both native resources even
+                // if one fails, holding the reservation through the LUID check.
+                let down = adapter.down();
+                let wfp = filters.as_mut().map(wfp::Filters::close).transpose();
+                let closed = adapter.close();
+                drop(reservation);
+                closed?;
+                down?;
+                wfp?;
+                Ok(())
+            },
         )
     }
 
@@ -222,7 +234,7 @@ pub struct Session {
     profile_id: [u8; 32],
     pub warning: Option<&'static str>,
     stop: mpsc::Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
     data: Arc<Mutex<Option<(Instant, Stats)>>>,
 }
 
@@ -247,6 +259,7 @@ impl Session {
         profile_id: [u8; 32],
         activate: impl FnOnce() -> Result<T> + Send + 'static,
         poll: fn(&T) -> Result<Stats>,
+        shutdown: fn(T) -> Result<()>,
     ) -> Result<Self> {
         let (ready, started) = mpsc::sync_channel(0);
         let (stop, wait) = mpsc::channel();
@@ -259,7 +272,7 @@ impl Session {
                     Ok(pair) => pair,
                     Err(err) => {
                         let _ = ready.send(Err(err));
-                        return;
+                        return Ok(());
                     }
                 };
                 let mut first = true;
@@ -287,7 +300,7 @@ impl Session {
                         break;
                     }
                 }
-                drop(resources);
+                shutdown(resources)
             })?;
         let session = Session {
             profile_id,
@@ -303,6 +316,21 @@ impl Session {
     pub fn running(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
+
+    pub fn disconnect(mut self) -> Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> Result<()> {
+        if let Some(worker) = self.worker.take() {
+            let _ = self.stop.send(());
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Поток WireGuardNT аварийно завершился"))??;
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> Option<Stats> {
         let (when, stats) = (*self.data.lock().ok()?)?;
         (self.running() && when.elapsed() < Duration::from_secs(4)).then_some(stats)
@@ -310,10 +338,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.stop_and_join();
     }
 }
 
@@ -350,10 +375,19 @@ mod tests {
                     fail,
                 ))
             };
-            let result = Session::launch(None, [0; 32], open, |(_, _, failed)| {
-                ensure!(!failed, "simulated startup error");
-                Ok(Stats::from_peer(0, 0, 0, 0))
-            });
+            let result = Session::launch(
+                None,
+                [0; 32],
+                open,
+                |(_, _, failed)| {
+                    ensure!(!failed, "simulated startup error");
+                    Ok(Stats::from_peer(0, 0, 0, 0))
+                },
+                |resources| {
+                    drop(resources);
+                    Ok(())
+                },
+            );
             assert_eq!(result.is_err(), fail);
             drop(result);
             assert_eq!(
@@ -361,6 +395,22 @@ mod tests {
                 &["FwpmEngineClose0", "DOWN", "WireGuardCloseAdapter"]
             );
         }
+    }
+
+    #[test]
+    fn disconnect_waits_for_shutdown_and_propagates_failure() {
+        let session = Session::launch(
+            None,
+            [0; 32],
+            || Ok(()),
+            |_| Ok(Stats::from_peer(0, 0, 0, 0)),
+            |_| anyhow::bail!("shutdown failed"),
+        )
+        .unwrap();
+        assert_eq!(
+            session.disconnect().unwrap_err().to_string(),
+            "shutdown failed"
+        );
     }
 
     #[test]

@@ -105,20 +105,25 @@ fn condition(
     }
 }
 
-pub(super) struct Filters(HANDLE, unsafe extern "system" fn(HANDLE) -> u32);
+pub(super) struct Filters(HANDLE, Option<unsafe extern "system" fn(HANDLE) -> u32>);
 impl Drop for Filters {
     fn drop(&mut self) {
         // Close also aborts an unfinished transaction and releases all dynamic objects.
-        unsafe {
-            (self.1)(self.0);
-        }
+        let _ = self.close();
     }
 }
 
 impl Filters {
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(close) = self.1.take() {
+            win_code(unsafe { close(self.0) }).context("Не удалось закрыть сессию WFP")?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn mock(close: unsafe extern "system" fn(HANDLE) -> u32) -> Self {
-        Self(ptr::null_mut(), close)
+        Self(ptr::null_mut(), Some(close))
     }
 
     pub fn activate(policy: &Policy, apps: &[String], luid: u64) -> Result<Option<Self>> {
@@ -141,7 +146,7 @@ impl Filters {
                 &session,
                 &mut handle,
             ))?;
-            let filters = Self(handle, FwpmEngineClose0);
+            let filters = Self(handle, Some(FwpmEngineClose0));
             win_code(FwpmTransactionBegin0(handle, 0))?;
             let layer = FWPM_SUBLAYER0 {
                 subLayerKey: SUBLAYER,

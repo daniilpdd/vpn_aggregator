@@ -106,13 +106,19 @@ enum Change<T> {
 // connecting. On a failed save also close the new one before recovering.
 fn handover<T>(
     current: Option<T>,
+    disconnect: impl Fn(T) -> Result<()>,
     connect: impl FnOnce() -> Result<T>,
     persist: impl FnOnce() -> Result<()>,
     restore: Option<impl FnOnce() -> Result<T>>,
 ) -> Result<Change<T>> {
-    drop(current);
+    if let Some(old) = current {
+        disconnect(old)?;
+    }
     let result = connect().and_then(|next| {
-        persist()?;
+        if let Err(error) = persist() {
+            disconnect(next)?;
+            return Err(error);
+        }
         Ok(next)
     });
     match result {
@@ -137,6 +143,26 @@ struct Task {
     wait_on_exit: bool,
     label: &'static str,
     rx: mpsc::Receiver<Result<Event>>,
+}
+
+// On exit do not process UI actions such as automatically connecting after
+// an import. A worker can still return a live session after the last frame.
+fn finish_shutdown(session: Option<Session>, task: Option<Task>) -> Result<()> {
+    let active = session.map(Session::disconnect).transpose();
+    if let Some(task) = task.filter(|t| t.wait_on_exit) {
+        match task
+            .rx
+            .recv()
+            .context("Фоновая операция прервана при выходе")??
+        {
+            Event::Connected(s) | Event::Changed(_, s) | Event::Recovered(s, _) => {
+                s.disconnect()?
+            }
+            _ => {}
+        }
+    }
+    active?;
+    Ok(())
 }
 
 const TABS: [&str; 5] = [
@@ -174,6 +200,7 @@ impl Default for ServerFields {
 
 #[derive(Default)]
 struct App {
+    exiting: Option<std::thread::JoinHandle<Result<()>>>,
     tray: Option<tray::Tray>,
     settings: Profiles,
     profile_name: String,
@@ -258,16 +285,44 @@ impl App {
         }
     }
 
-    fn shutdown(&mut self) {
-        drop(self.session.take());
-        // A connection may have completed after the last UI poll. Await its
-        // result and drop any new Session before allowing the process to exit.
-        if let Some(task) = self.task.take()
-            && task.wait_on_exit
-        {
-            drop(task.rx.recv());
+    fn exit_frame(&mut self, ctx: &Context) -> bool {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if self.exiting.is_none() {
+            if !close && !self.tray.as_ref().is_some_and(tray::Tray::exit_requested) {
+                return false;
+            }
+            if let Some(tray) = &self.tray {
+                tray.update(&self.settings, true);
+            }
+            let session = self.session.take();
+            let task = self.task.take();
+            self.exiting = Some(std::thread::spawn(move || finish_shutdown(session, task)));
         }
+        if self.exiting.as_ref().is_some_and(|job| job.is_finished()) {
+            if !close {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        } else {
+            if close {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+            CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| ui.heading("Завершаем работу VPN…"));
+            });
+        }
+        true
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        let result = if let Some(job) = self.exiting.take() {
+            job.join()
+                .map_err(|_| anyhow::anyhow!("Поток отключения прерван"))?
+        } else {
+            finish_shutdown(self.session.take(), self.task.take())
+        };
         self.tray = None;
+        result
     }
 
     fn edit(
@@ -368,8 +423,12 @@ impl App {
             }
             self.last_health_check = Some(Instant::now());
             if !session.running() {
-                self.session = None;
-                self.note = Some(("Туннель остановился. VPN больше не активен.".into(), RED));
+                let result = self.session.take().unwrap().disconnect();
+                let message = match result {
+                    Ok(()) => "Туннель остановился. VPN больше не активен.".into(),
+                    Err(err) => format!("{err:#}"),
+                };
+                self.note = Some((message, RED));
             }
         }
     }
@@ -449,7 +508,13 @@ impl App {
         self.lifecycle(ctx, "Переключение туннеля", move || {
             next.select(index)?;
             let restore = current.as_ref().map(|session| session.recovery(previous));
-            match handover(current, || plan.connect(), || store::save(&next), restore)? {
+            match handover(
+                current,
+                Session::disconnect,
+                || plan.connect(),
+                || store::save(&next),
+                restore,
+            )? {
                 Change::Connected(session) => Ok(Event::Changed(next, session)),
                 Change::Recovered(session, reason) => Ok(Event::Recovered(session, reason)),
             }
@@ -669,7 +734,9 @@ impl App {
                     if primary(ui, "Отключить") {
                         let session = self.session.take();
                         self.lifecycle(ui.ctx(), "Отключение WireGuardNT", move || {
-                            drop(session);
+                            if let Some(session) = session {
+                                session.disconnect()?;
+                            }
                             Ok(Event::Message("Туннель остановлен.".into()))
                         });
                     }
@@ -1385,10 +1452,28 @@ fn show_prefixes(ui: &mut Ui, nets: &[ipnet::IpNet]) {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown();
+        if let Err(err) = self.shutdown() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            let text: Vec<_> = format!("Ошибка при выходе из VPN Aggregator.\n{err:#}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            // SAFETY: both UTF-16 strings outlive the modal dialog.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    windows_sys::w!("VPN Aggregator"),
+                    MB_ICONERROR,
+                );
+            }
+        }
     }
 
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.exit_frame(ctx) {
+            return;
+        }
         self.poll(ctx);
         if let Some(index) = self.tray.as_ref().and_then(tray::Tray::take_request) {
             self.select_profile(ctx, index);
@@ -1529,6 +1614,36 @@ fn dashboard_actions_only_need_a_profile() {
     }
 }
 #[test]
+fn closing_defers_window_destruction_until_the_pending_job_finishes() {
+    let ctx = Context::default();
+    let mut app = App::default();
+    let (release, wait) = mpsc::channel();
+    app.lifecycle(&ctx, "test", move || {
+        wait.recv()?;
+        Ok(Event::Message(String::new()))
+    });
+    for _ in 0..2 {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let output = ctx.run(input, |ctx| assert!(app.exit_frame(ctx)));
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(app.task.is_none());
+    }
+    release.send(()).unwrap();
+    app.shutdown().unwrap();
+    assert!(app.exiting.is_none());
+}
+
+#[test]
 fn exit_waits_for_inflight_lifecycle_and_drops_queued_result() {
     use std::sync::Arc;
     let ctx = Context::default();
@@ -1564,6 +1679,10 @@ fn profile_handover_orders_cleanup_and_recovers_failures() {
         let log = RefCell::new(Vec::new());
         let change = handover(
             Some(Tunnel(&log, "close old")),
+            |tunnel| {
+                drop(tunnel);
+                Ok(())
+            },
             || {
                 log.borrow_mut().push("start");
                 anyhow::ensure!(!matches!(failure, "start" | "restore"), "start failed");
