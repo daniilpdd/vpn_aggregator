@@ -1,4 +1,4 @@
-use super::{nt::family, win_code};
+use super::{dns, nt::family, win_code};
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use std::{
@@ -18,6 +18,9 @@ pub(super) struct Policy {
     pub unavailable: Vec<IpNet>,
     pub sources: [Option<IpAddr>; 2],
     automatic_source: [bool; 2],
+    full: [bool; 2],
+    pub dns: Vec<IpAddr>,
+    pub restrict_dns: bool,
 }
 
 impl Policy {
@@ -26,14 +29,13 @@ impl Policy {
         for ip in addresses.iter().map(IpNet::addr) {
             policy.sources[usize::from(ip.is_ipv6())].get_or_insert(ip);
         }
-        let mut full = [false; 2];
         for &net in nets {
             let index = usize::from(net.addr().is_ipv6());
             if policy.sources[index].is_none() {
                 policy.unavailable.push(net);
             } else {
                 policy.automatic_source[index] = true;
-                full[index] |= net.prefix_len() == 0;
+                policy.full[index] |= net.prefix_len() == 0;
                 policy.routes.push((net, 0));
             }
         }
@@ -42,7 +44,7 @@ impl Policy {
         if apps {
             for (index, addr) in policy.sources.iter().enumerate() {
                 if let Some(ip) = addr
-                    && !full[index]
+                    && !policy.full[index]
                 {
                     policy
                         .routes
@@ -53,9 +55,59 @@ impl Policy {
         policy
     }
 
+    // Prepare settings for review. Only install() writes anything to Windows.
+    pub fn profile_settings(&mut self, wg: &super::WireGuard, supported: bool) -> String {
+        let family = |index: usize| {
+            if self.full[index] {
+                "маршрут по умолчанию через VPN"
+            } else if self.automatic_source[index] {
+                "через VPN только сети из AllowedIPs"
+            } else if self
+                .unavailable
+                .iter()
+                .any(|net| usize::from(net.addr().is_ipv6()) == index)
+            {
+                "сети из AllowedIPs заблокированы, нет Address"
+            } else {
+                "вне VPN"
+            }
+        };
+        let mut summary = format!("IPv4 — {}.\nIPv6 — {}.", family(0), family(1));
+        let dns = wg
+            .dns
+            .iter()
+            .copied()
+            .filter(|ip| {
+                self.full[usize::from(ip.is_ipv6())]
+                    && !wg.address.iter().any(|net| net.addr() == *ip)
+            })
+            .collect::<Vec<_>>();
+        if !self.full.contains(&true) {
+            summary.push_str("\nDNS — системный. Профиль охватывает только отдельные сети.");
+        } else if dns.is_empty() {
+            summary.push_str(
+                "\nDNS — системный. В профиле нет подходящего DNS для маршрута по умолчанию.",
+            );
+        } else if !supported {
+            summary.push_str(
+                "\nDNS — системный. Эта версия Windows не поддерживает настройку DNS адаптера.",
+            );
+        } else {
+            self.dns = dns;
+            // Blocking off-tunnel port 53 must never block the tunnel itself.
+            self.restrict_dns = wg.peer.port != 53;
+            summary.push_str(if self.restrict_dns {
+                "\nDNS — из профиля. Внешние запросы на порт 53 вне VPN блокируются."
+            } else {
+                "\nDNS — из профиля. Блокировка внешнего DNS отключена, сервер VPN использует порт 53."
+            });
+        }
+        summary
+    }
+
     pub fn install(&self, luid: NET_LUID_LH, addresses: &[IpNet], mtu: u16) -> Result<()> {
         for &ip in self.sources.iter().flatten() {
-            setup(luid, ip, mtu)?;
+            setup(luid, ip, mtu, self.full[usize::from(ip.is_ipv6())])?;
         }
         for ip in addresses.iter().map(IpNet::addr) {
             let mut row = MIB_UNICASTIPADDRESS_ROW::default();
@@ -82,11 +134,18 @@ impl Policy {
             win_code(unsafe { CreateIpForwardEntry2(&row) })
                 .with_context(|| format!("Создание маршрута {net}"))?;
         }
-        Ok(())
+        // A LAN prefix may otherwise win over /0 for a private VPN resolver.
+        // Each resolver is already covered by its family's confirmed /0.
+        for &ip in &self.dns {
+            let row = route(luid, IpNet::from(ip), 0);
+            win_code(unsafe { CreateIpForwardEntry2(&row) })
+                .context("Создание маршрута к DNS WireGuard")?;
+        }
+        dns::install(luid, &self.dns)
     }
 }
 
-fn setup(luid: NET_LUID_LH, ip: IpAddr, mtu: u16) -> Result<()> {
+fn setup(luid: NET_LUID_LH, ip: IpAddr, mtu: u16, full: bool) -> Result<()> {
     let mut row = MIB_IPINTERFACE_ROW {
         Family: family(ip),
         InterfaceLuid: luid,
@@ -103,7 +162,7 @@ fn setup(luid: NET_LUID_LH, ip: IpAddr, mtu: u16) -> Result<()> {
         break;
     }
     row.UseAutomaticMetric = false;
-    row.Metric = 1;
+    row.Metric = if full { 0 } else { 1 };
     row.NlMtu = mtu.into();
     row.SitePrefixLength = 0;
     row.DadTransmits = 0;

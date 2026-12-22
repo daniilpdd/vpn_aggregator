@@ -438,7 +438,7 @@ mod tests {
     #[ignore = "downloads the latest installer from GitHub without running it"]
     fn live_published_update() -> Result<()> {
         let feed = Feed::configured();
-        let release = feed.check_for("0.4.2")?.context("Обновление не найдено")?;
+        let release = feed.check_for("0.5.0")?.context("Обновление не найдено")?;
         assert_eq!(release.version(), VERSION);
         let _verified = release.download(|_| true)?;
         assert!(feed.check()?.is_none());
