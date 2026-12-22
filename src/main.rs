@@ -20,6 +20,7 @@ use std::{
 use style::*;
 use vpn_aggregator::{
     bgp,
+    config::Config,
     engine::{self, Session},
     routes::{self, List},
     windows,
@@ -209,6 +210,7 @@ struct App {
     settings: Profiles,
     profile_name: String,
     confirm_delete: bool,
+    confirm_forget: bool,
     delete_source: Option<u64>,
     page: usize,
     task: Option<Task>,
@@ -468,6 +470,7 @@ impl App {
     fn switch(&mut self, page: usize, ctx: &Context) {
         self.page = page;
         self.confirm_delete = false;
+        self.confirm_forget = false;
         if !self.load_failed {
             self.note = None;
         }
@@ -483,6 +486,7 @@ impl App {
     }
 
     fn apply_profiles(&mut self, settings: Profiles) {
+        self.confirm_forget = false;
         if self.settings.name() != settings.name() {
             self.profile_name.clear();
             self.confirm_delete = false;
@@ -649,8 +653,8 @@ impl App {
                 .settings
                 .current()
                 .profile
-                .as_deref()
-                .map(filename)
+                .as_ref()
+                .map(|config| filename(config.name()))
                 .unwrap_or_else(|| "Файл .conf не выбран".into());
             label(
                 ui,
@@ -664,7 +668,7 @@ impl App {
             );
             label(
                 ui,
-                "Списки IP и серверы BGP доступны всем профилям. Путь к .conf и приложения сохраняются отдельно.",
+                "Списки IP и серверы BGP общие. Конфигурация WireGuard и приложения у каждого профиля свои.",
             );
         });
         self.shared_sources(ui, true, false);
@@ -697,7 +701,7 @@ impl App {
             });
             label(
                 ui,
-                "В новом профиле все источники выключены, файл WireGuard остаётся прежним. Копия сохраняет переключатели и выбор приложений.",
+                "Новый профиль наследует конфигурацию WireGuard. При копировании также сохраняются переключатели и выбор приложений.",
             );
             if self.settings.items.len() > 1 {
                 ui.separator();
@@ -705,7 +709,7 @@ impl App {
                     label(
                         ui,
                         format!(
-                            "Удалить профиль «{}»? Общие источники и файл .conf сохранятся.",
+                            "Удалить профиль «{}» вместе с его копией конфигурации? Исходный .conf и другие профили сохранятся.",
                             self.settings.name()
                         ),
                     );
@@ -734,6 +738,9 @@ impl App {
             ui.horizontal(|ui| {
                 title(ui, "WireGuard");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !active && self.settings.current().profile.is_some() && secondary(ui, "Убрать…") {
+                        self.confirm_forget = true;
+                    }
                     if !active
                         && secondary(
                             ui,
@@ -748,17 +755,48 @@ impl App {
                             .pick_file()
                     {
                         self.edit(ui, move |s| {
-                            s.current_mut().profile = Some(path);
-                            Ok("Профиль выбран. Ключи остаются в исходном файле.".into())
+                            s.current_mut().profile = Some(Config::import(&path)?);
+                            Ok("Конфигурация сохранена. Исходный файл больше не нужен для подключения.".into())
                         });
                     }
                 });
             });
             self.profile_selector(ui);
-            if let Some(path) = &self.settings.current().profile {
-                limited(ui, ui.available_width(), &path.to_string_lossy());
-            } else {
-                label(ui, "Выберите файл .conf с одним сервером WireGuard.");
+            match &self.settings.current().profile {
+                Some(Config::Saved { filename, .. }) => {
+                    limited(
+                        ui,
+                        ui.available_width(),
+                        &format!("Сохранено в приложении  ·  {}", filename.display()),
+                    );
+                }
+                Some(Config::Legacy(path)) => {
+                    limited(ui, ui.available_width(), &path.to_string_lossy());
+                    ui.colored_label(RED, "Не удалось сохранить копию. Выберите доступный .conf через «Сменить .conf».");
+                }
+                None => label(ui, "Выберите файл .conf с одним сервером WireGuard."),
+            }
+            if self.confirm_forget && !active {
+                label(
+                    ui,
+                    "Убрать конфигурацию только из этого профиля? Если исходного файла больше нет, восстановить её из этого профиля не получится.",
+                );
+                ui.horizontal(|ui| {
+                    if secondary(ui, "Отмена") {
+                        self.confirm_forget = false;
+                    }
+                    if ui
+                        .button(RichText::new("Убрать из профиля").color(RED))
+                        .clicked()
+                    {
+                        self.confirm_forget = false;
+                        self.edit(ui, |s| {
+                            s.current_mut().profile = None;
+                            Ok("Конфигурация убрана из профиля. Исходный файл не изменён.".into())
+                        });
+                    }
+                });
+                return;
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -1613,7 +1651,8 @@ fn dashboard_actions_only_need_a_profile() {
             let ctx = Context::default();
             theme(&ctx);
             let mut app = App::default();
-            app.settings.current_mut().profile = selected.then(|| temp.path().join("missing.conf"));
+            app.settings.current_mut().profile =
+                selected.then(|| Config::Legacy(temp.path().join("missing.conf")));
             let mut frame = |events| {
                 let input = RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 680.))),
