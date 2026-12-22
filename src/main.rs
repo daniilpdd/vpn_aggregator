@@ -5,6 +5,7 @@ use profiles::Profiles;
 mod store;
 mod style;
 mod tray;
+mod update_ui;
 
 use anyhow::{Context as _, Result};
 use eframe::egui::*;
@@ -84,6 +85,7 @@ fn install_driver_from_setup() -> i32 {
 }
 
 enum Event {
+    InstallerStarted,
     Load(Profiles),
     Saved(Profiles, String),
     Processes(Vec<String>),
@@ -165,12 +167,13 @@ fn finish_shutdown(session: Option<Session>, task: Option<Task>) -> Result<()> {
     Ok(())
 }
 
-const TABS: [&str; 5] = [
+const TABS: [&str; 6] = [
     "Подключение",
     "Списки IP",
     "Сети BGP",
     "Приложения",
     "Профили",
+    "Обновления",
 ];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +203,7 @@ impl Default for ServerFields {
 
 #[derive(Default)]
 struct App {
+    updates: update_ui::Updates,
     exiting: Option<std::thread::JoinHandle<Result<()>>>,
     tray: Option<tray::Tray>,
     settings: Profiles,
@@ -285,18 +289,22 @@ impl App {
         }
     }
 
+    fn begin_exit(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.update(&self.settings, true);
+        }
+        let session = self.session.take();
+        let task = self.task.take();
+        self.exiting = Some(std::thread::spawn(move || finish_shutdown(session, task)));
+    }
+
     fn exit_frame(&mut self, ctx: &Context) -> bool {
         let close = ctx.input(|i| i.viewport().close_requested());
         if self.exiting.is_none() {
             if !close && !self.tray.as_ref().is_some_and(tray::Tray::exit_requested) {
                 return false;
             }
-            if let Some(tray) = &self.tray {
-                tray.update(&self.settings, true);
-            }
-            let session = self.session.take();
-            let task = self.task.take();
-            self.exiting = Some(std::thread::spawn(move || finish_shutdown(session, task)));
+            self.begin_exit();
         }
         if self.exiting.as_ref().is_some_and(|job| job.is_finished()) {
             if !close {
@@ -351,6 +359,11 @@ impl App {
                 let loading = task.label == "Загрузка настроек";
                 self.task = None;
                 match r {
+                    Ok(Event::InstallerStarted) => {
+                        self.begin_exit();
+                        self.reveal();
+                        return;
+                    }
                     Ok(Event::Load(s)) => self.settings = s,
                     Ok(Event::Saved(s, message)) => {
                         self.apply_profiles(s);
@@ -430,6 +443,25 @@ impl App {
                 };
                 self.note = Some((message, RED));
             }
+        }
+    }
+
+    fn update_page(&mut self, ui: &mut Ui) {
+        if let Some(installer) = self.updates.show(ui, self.session.is_some()) {
+            let session = self.session.take();
+            self.lifecycle(
+                ui.ctx(),
+                "Подготовка к установке",
+                move || {
+                    installer.install(|| {
+                        if let Some(session) = session {
+                            session.disconnect()?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(Event::InstallerStarted)
+                },
+            );
         }
     }
 
@@ -1475,6 +1507,10 @@ impl eframe::App for App {
             return;
         }
         self.poll(ctx);
+        if self.exiting.is_some() {
+            self.exit_frame(ctx);
+            return;
+        }
         if let Some(index) = self.tray.as_ref().and_then(tray::Tray::take_request) {
             self.select_profile(ctx, index);
         }
@@ -1533,7 +1569,7 @@ impl eframe::App for App {
                 } else if let Some((note, color)) = &self.note {
                     ui.colored_label(*color, note);
                 }
-                if self.page != 0 && self.session.is_some() {
+                if (1..=4).contains(&self.page) && self.session.is_some() {
                     label(
                         ui,
                         "Для изменения правил отключите туннель на вкладке «Подключение».",
@@ -1548,7 +1584,8 @@ impl eframe::App for App {
                             1 => self.lists(ui),
                             2 => self.bgp(ui),
                             3 => self.apps(ui),
-                            _ => self.profiles(ui),
+                            4 => self.profiles(ui),
+                            _ => self.update_page(ui),
                         });
                 });
             });
