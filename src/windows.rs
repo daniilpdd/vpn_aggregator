@@ -4,11 +4,18 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE},
+    Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, GetLastError,
+        INVALID_HANDLE_VALUE,
+    },
     NetworkManagement::{
-        IpHelper::{ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2},
+        IpHelper::{
+            ConvertInterfaceAliasToLuid, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
+            MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+        },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
+    Networking::WinSock::AF_UNSPEC,
     System::{Diagnostics::ToolHelp::*, Threading::*},
 };
 
@@ -37,13 +44,63 @@ fn reserve_named(name: &str) -> Result<OwnedHandle> {
 }
 
 pub(crate) fn tunnel_up(luid: NET_LUID_LH) -> bool {
+    tunnel_status(luid).unwrap_or(false)
+}
+
+fn tunnel_status(luid: NET_LUID_LH) -> io::Result<bool> {
     // Never infer ownership or status from a display name. Only query the
     // interface returned by WireGuardGetAdapterLUID for this session.
     let mut row = MIB_IF_ROW2 {
         InterfaceLuid: luid,
         ..Default::default()
     };
-    unsafe { GetIfEntry2(&mut row) == 0 && row.OperStatus == IfOperStatusUp }
+    match unsafe { GetIfEntry2(&mut row) } {
+        0 => Ok(row.OperStatus == IfOperStatusUp),
+        ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND => Ok(false),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+fn has_routes(rows: &[MIB_IPFORWARD_ROW2], luid: NET_LUID_LH) -> bool {
+    // Both unions contain the numeric Windows interface identifier.
+    rows.iter()
+        .any(|row| unsafe { row.InterfaceLuid.Value == luid.Value })
+}
+
+// Query only at teardown. Do not remove routes by prefix: the same
+// destination may legitimately be present on a different interface.
+pub(crate) fn tunnel_remains(luid: NET_LUID_LH) -> io::Result<bool> {
+    if tunnel_status(luid)? {
+        return Ok(true);
+    }
+    let mut table = std::ptr::null_mut();
+    // SAFETY: IP Helper supplies NumEntries contiguous rows, including both
+    // address families. No borrowed row escapes the allocation.
+    unsafe {
+        match GetIpForwardTable2(AF_UNSPEC, &mut table) {
+            ERROR_NOT_FOUND => return Ok(false),
+            0 if !table.is_null() => {}
+            0 => return Err(io::Error::other("Windows не вернула таблицу маршрутов")),
+            code => return Err(io::Error::from_raw_os_error(code as i32)),
+        }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let remains = has_routes(rows, luid);
+        FreeMibTable(table.cast());
+        Ok(remains)
+    }
+}
+
+#[test]
+fn teardown_only_counts_routes_on_our_luid() {
+    let own = NET_LUID_LH { Value: 42 };
+    let mut rows = [MIB_IPFORWARD_ROW2::default(); 2];
+    rows[0].InterfaceLuid.Value = 7;
+    assert!(!has_routes(&rows, own));
+    rows[1].InterfaceLuid = own;
+    assert!(has_routes(&rows, own));
 }
 
 pub fn processes() -> Result<Vec<String>> {

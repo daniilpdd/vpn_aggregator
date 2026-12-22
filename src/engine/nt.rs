@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
 use std::{
     net::{IpAddr, SocketAddr},
-    ptr,
-    time::{SystemTime, UNIX_EPOCH},
+    ptr, thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
     Win32::{
@@ -194,6 +194,7 @@ struct AdapterHandle {
     raw: HANDLE,
     set_state: SetState,
     close: Close,
+    down: bool,
 }
 
 #[cfg(test)]
@@ -202,6 +203,7 @@ pub(super) fn mock_handle(set_state: SetState, close: Close) -> impl Drop {
         raw: ptr::null_mut(),
         set_state,
         close,
+        down: false,
     }
 }
 impl Adapter {
@@ -224,6 +226,7 @@ impl Adapter {
                     raw: handle,
                     set_state: api.set_state,
                     close: api.close,
+                    down: false,
                 },
                 api,
                 luid: Default::default(),
@@ -247,6 +250,19 @@ impl Adapter {
     pub fn up(&self) -> Result<()> {
         win_bool(unsafe { (self.handle.set_state)(self.handle.raw, 1) })
             .context("Запуск WireGuardNT")
+    }
+
+    pub fn down(&mut self) -> Result<()> {
+        self.handle.down(self.api.get_state)
+    }
+
+    pub fn close(self) -> Result<()> {
+        let luid = self.luid;
+        drop(self);
+        wait_for_down(
+            || windows::tunnel_remains(luid),
+            || thread::sleep(Duration::from_millis(50)),
+        )
     }
 
     pub fn snapshot(&self) -> Result<Stats> {
@@ -274,11 +290,57 @@ impl Adapter {
     }
 }
 
+fn wait_for_down(
+    mut status: impl FnMut() -> std::io::Result<bool>,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    for attempt in 0..=60 {
+        match status() {
+            Ok(false) => return Ok(()),
+            Ok(true) if attempt == 60 => {
+                anyhow::bail!(
+                    "После закрытия WireGuardNT в Windows остался активный интерфейс или его маршруты"
+                )
+            }
+            Err(err) if attempt == 60 => {
+                return Err(err).context("Не удалось проверить интерфейс и маршруты WireGuardNT");
+            }
+            _ => pause(),
+        }
+    }
+    unreachable!()
+}
+
+impl AdapterHandle {
+    fn down(&mut self, get_state: GetState) -> Result<()> {
+        for attempt in 0..3 {
+            if attempt != 0 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            // SAFETY: this worker owns the live handle and its DLL.
+            let set = win_bool(unsafe { (self.set_state)(self.raw, 0) });
+            let mut state = -1;
+            let read = win_bool(unsafe { get_state(self.raw, &mut state) });
+            if read.is_ok() && state == 0 {
+                self.down = true;
+                return Ok(());
+            }
+            if attempt == 2 {
+                set.context("Не удалось отключить WireGuardNT")?;
+                read.context("Не удалось проверить состояние WireGuardNT")?;
+            }
+        }
+        anyhow::bail!("WireGuardNT не подтвердил отключение")
+    }
+}
+
 impl Drop for AdapterHandle {
     fn drop(&mut self) {
         // Closing the creator handle deletes our virtual interface and its routes.
         unsafe {
-            (self.set_state)(self.raw, 0);
+            if !self.down {
+                (self.set_state)(self.raw, 0);
+            }
             (self.close)(self.raw);
         }
     }
@@ -288,6 +350,58 @@ impl Drop for AdapterHandle {
 mod tests {
     use super::*;
     use crate::wireguard::{SAMPLE, parse};
+
+    #[test]
+    fn retries_down_and_closes_once_even_if_driver_never_confirms() {
+        #[derive(Default)]
+        struct Calls {
+            down: usize,
+            close: usize,
+            never_down: bool,
+        }
+        unsafe extern "system" fn set(raw: HANDLE, state: i32) -> i32 {
+            if state == 0 {
+                unsafe { (*raw.cast::<Calls>()).down += 1 };
+            }
+            1
+        }
+        unsafe extern "system" fn get(raw: HANDLE, state: *mut i32) -> i32 {
+            unsafe {
+                let calls = &*raw.cast::<Calls>();
+                *state = i32::from(calls.never_down || calls.down < 2);
+            }
+            1
+        }
+        unsafe extern "system" fn close(raw: HANDLE) {
+            unsafe { (*raw.cast::<Calls>()).close += 1 };
+        }
+        for never_down in [false, true] {
+            let mut calls = Calls {
+                never_down,
+                ..Default::default()
+            };
+            let mut handle = AdapterHandle {
+                raw: std::ptr::from_mut(&mut calls).cast(),
+                set_state: set,
+                close,
+                down: false,
+            };
+            assert_eq!(handle.down(get).is_err(), never_down);
+            drop(handle);
+            assert_eq!(calls.close, 1);
+            assert_eq!(calls.down, if never_down { 4 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn waits_for_interface_and_never_treats_query_failure_as_down() {
+        let mut states = [true, true, false].into_iter();
+        let mut pauses = 0;
+        wait_for_down(|| Ok(states.next().unwrap()), || pauses += 1).unwrap();
+        assert_eq!(pauses, 2);
+        assert!(wait_for_down(|| Ok(true), || {}).is_err());
+        assert!(wait_for_down(|| Err(std::io::ErrorKind::PermissionDenied.into()), || {}).is_err());
+    }
     #[test]
     fn native_config_layout() {
         let wg = parse(SAMPLE).unwrap();
