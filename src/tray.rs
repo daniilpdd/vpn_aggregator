@@ -31,6 +31,7 @@ impl Menu {
 struct State {
     menu: Menu,
     request: Option<usize>,
+    exit: bool,
 }
 thread_local! {
     static STATE:RefCell<Option<State>>=const{RefCell::new(None)};
@@ -60,6 +61,7 @@ impl Tray {
             *slot = Some(State {
                 menu: Menu::default(),
                 request: None,
+                exit: false,
             })
         });
         Some(Self(hwnd))
@@ -84,6 +86,10 @@ impl Tray {
 
     pub fn take_request(&self) -> Option<usize> {
         STATE.with_borrow_mut(|slot| slot.as_mut()?.request.take())
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.exit))
     }
 
     pub fn reveal(&self) {
@@ -213,7 +219,7 @@ fn menu(hwnd: HWND) {
             }
             AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
         }
-        AppendMenuW(popup, MF_STRING, 2, windows_sys::w!("Отключить и выйти"));
+        AppendMenuW(popup, MF_STRING, 2, windows_sys::w!("Отключить и &выйти"));
         SetForegroundWindow(hwnd);
         let choice = TrackPopupMenu(
             popup,
@@ -240,12 +246,21 @@ fn menu(hwnd: HWND) {
                 PostMessageW(hwnd, WM_PAINT, 0, 0);
             }
         }
-        if choice == 1 || choice == 2 {
+        if choice == 1 {
             show(hwnd);
         }
-        // Let eframe take the same shutdown path as the title-bar close button.
         if choice == 2 {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            // Record exit before waking the hidden window. A pending profile
+            // command must not race shutdown or reconnect on the next frame.
+            STATE.with_borrow_mut(|slot| {
+                if let Some(state) = slot {
+                    state.exit = true;
+                    state.request = None;
+                    state.menu.busy = true;
+                }
+            });
+            show(hwnd);
+            PostMessageW(hwnd, WM_PAINT, 0, 0);
         }
     }
 }
@@ -311,6 +326,12 @@ pub fn icon() -> eframe::egui::IconData {
 #[test]
 #[ignore = "opens an isolated release window with two profiles and no VPN configuration"]
 fn desktop_tray_and_close() {
+    desktop_exit(false);
+    desktop_exit(true);
+}
+
+#[cfg(test)]
+fn desktop_exit(from_tray: bool) {
     use std::{
         process::{Child, Command},
         thread,
@@ -405,9 +426,21 @@ fn desktop_tray_and_close() {
             assert_eq!(IsWindowVisible(hwnd), 0);
             thread::sleep(Duration::from_millis(150));
         }
-        assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
-        until(|| IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0);
-        assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        if from_tray {
+            assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_RBUTTONUP as isize), 0);
+            until(|| {
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                GetGUIThreadInfo(ui_thread, &mut info) != 0 && info.hwndMenuOwner == hwnd
+            });
+            assert_ne!(PostMessageW(hwnd, WM_CHAR, 'в' as usize, 1), 0);
+        } else {
+            assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
+            until(|| IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0);
+            assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        }
         until(|| child.0.try_wait().unwrap().is_some());
         assert!(child.0.wait().unwrap().success());
     }
