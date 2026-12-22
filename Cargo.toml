@@ -1,10 +1,11 @@
 [package]
 name = "vpn_aggregator"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
@@ -22,8 +23,9 @@ libloading = "0.8"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_LibraryLoader",
     "Win32_System_Rpc", "Win32_System_Services", "Win32_Networking_WinSock",
+    "Win32_System_Com", "Win32_System_Registry", "Win32_Storage_FileSystem",
     "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_SystemInformation",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",

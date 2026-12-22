@@ -21,7 +21,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
 
 fn win_code(code: u32) -> Result<()> {
     if code == 0 {
@@ -129,14 +128,11 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
 }
 
 pub fn prepare(settings: &Settings) -> Result<Plan> {
-    let path = settings
+    let profile = settings
         .profile
-        .as_deref()
+        .as_ref()
         .context("Выберите .conf WireGuard")?;
-    let profile =
-        Zeroizing::new(fs::read_to_string(path).context("Не удалось прочитать .conf WireGuard")?);
-    let plan = compile(settings, &profile)?;
-    drop(profile);
+    let plan = profile.with_text(|text| compile(settings, text))?;
     nt::check(&plan.wg)?;
     if !plan.apps.is_empty() {
         driver::package()?;
@@ -476,9 +472,10 @@ mod tests {
         let profile = temp.path().join("sample.conf");
         fs::write(&profile, SAMPLE)?;
         let mut settings = Settings {
-            profile: Some(profile),
+            profile: Some(crate::config::Config::import(&profile)?),
             ..Default::default()
         };
+        fs::remove_file(profile)?;
         assert!(prepare(&settings)?.profile_routes().is_some());
         settings.add_app(env::current_exe()?.to_string_lossy().into_owned());
         assert!(prepare(&settings)?.profile_routes().is_none());

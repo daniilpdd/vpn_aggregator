@@ -146,6 +146,13 @@ pub fn nav(ui: &mut Ui, index: usize, name: &str, selected: bool) -> bool {
                 p.circle_filled(c + vec2(dx, dy), 2.6, fg);
             }
         }
+        5 => {
+            p.line_segment([c + vec2(0., -8.), c + vec2(0., 4.)], st);
+            for dx in [-5., 5.] {
+                p.line_segment([c + vec2(dx, -1.), c + vec2(0., 4.)], st);
+            }
+            p.line_segment([c + vec2(-8., 8.), c + vec2(8., 8.)], st);
+        }
         _ => {
             for dx in [-4.5, 4.5] {
                 for dy in [-4.5, 4.5] {
@@ -169,7 +176,7 @@ pub fn nav(ui: &mut Ui, index: usize, name: &str, selected: bool) -> bool {
     res.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let units = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"];
     if bytes < 1024 {
         return format!("{bytes} Б");
