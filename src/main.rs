@@ -95,7 +95,7 @@ enum Event {
     Connected(Session),
     Changed(Profiles, Session),
     Recovered(Session, String),
-    Warning(&'static str),
+    Warning(String),
     Preview(bgp::Download),
     Imported(Profiles, String, bool),
 }
@@ -412,7 +412,7 @@ impl App {
                         self.reveal();
                     }
                     Ok(Event::Message(text)) => self.note = Some((text, TEAL)),
-                    Ok(Event::Warning(text)) => self.note = Some((text.into(), RED)),
+                    Ok(Event::Warning(text)) => self.note = Some((text, RED)),
                     Ok(Event::Connected(session)) => {
                         self.last_health_check = None;
                         self.session = Some(session);
@@ -569,10 +569,15 @@ impl App {
             move || {
                 let plan = engine::prepare(&s)?;
                 if !activate {
-                    Ok(if let Some(warning) = plan.warning {
-                        Event::Warning(warning)
-                    } else {
-                        Event::Message("Профиль и правила проверены. Туннель не запускался.".into())
+                    Ok(match (plan.profile_summary, plan.warning) {
+                        (Some(summary), Some(_)) => Event::Warning(summary),
+                        (Some(summary), None) => Event::Message(format!(
+                            "Профиль проверен. Туннель не запускался.\n{summary}"
+                        )),
+                        (None, Some(warning)) => Event::Warning(warning.into()),
+                        (None, None) => Event::Message(
+                            "Профиль и правила проверены. Туннель не запускался.".into(),
+                        ),
                     })
                 } else if plan.profile_routes().is_some() {
                     Ok(Event::Review(Box::new(plan)))
@@ -584,28 +589,24 @@ impl App {
     }
 
     fn review_routes(&mut self, ctx: &Context) {
-        let Some(routes) = self
-            .review
-            .as_deref()
-            .and_then(engine::Plan::profile_routes)
-        else {
+        let Some(plan) = self.review.as_deref() else {
+            return;
+        };
+        let Some(routes) = plan.profile_routes() else {
             return;
         };
         let response = Modal::new(Id::new("profile_routes")).show(ctx, |ui| {
             ui.set_width(440.);
             title(ui, "Подключиться по правилам профиля?");
-            if let Some(index)=self.switching{label(ui,format!("Профиль «{}». До подтверждения действует прежний туннель.",self.settings.items[index].name));}
-            label(ui, "Нет активных правил. Через VPN пойдёт трафик всех приложений к этим сетям из AllowedIPs, в том числе адреса из выключенных списков.");
-            if let Some(text)=self.review.as_ref().and_then(|p|p.warning){
-                ui.colored_label(RED,text);
+            if let Some(index) = self.switching {
+                label(ui, format!("Профиль «{}». До подтверждения действует прежний туннель.", self.settings.items[index].name));
             }
-            for net in routes.nets.iter().filter(|n| n.prefix_len() == 0) {
-                let warning = if net.addr().is_ipv4() {
-                    "Включён весь IPv4-трафик."
-                } else {
-                    "Включён весь IPv6-трафик."
-                };
-                ui.colored_label(RED, warning);
+            label(ui, "Нет активных правил. Сети из AllowedIPs действуют для всех программ. Выключенные списки не исключают адреса из этих сетей.");
+            if let Some(text) = &plan.profile_summary {
+                ui.label(text);
+            }
+            if let Some(text) = plan.warning {
+                ui.colored_label(RED, text);
             }
             show_nets(ui, routes);
             ui.horizontal(|ui| {
@@ -828,10 +829,7 @@ impl App {
                     ui.colored_label(RED, text);
                 }
             } else {
-                label(
-                    ui,
-                    "Для запуска нужны права администратора. DNS остаётся системным.",
-                );
+                label(ui, "Для запуска нужны права администратора.");
             }
         });
         ui.add_space(4.);
@@ -851,11 +849,10 @@ impl App {
             label(
                 ui,
                 if self.settings.has_rules() {
-                    "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую."
-                } else if active {
-                    "Используются сети из AllowedIPs профиля WireGuard."
+                    "Достаточно совпадения IP или приложения. Остальной трафик идёт напрямую. DNS остаётся системным."
                 } else {
-                    "Нет активных правил. Включите список, добавьте приложение или подтвердите сети из AllowedIPs при подключении."
+                    self.session.as_ref().and_then(|s| s.profile_summary.as_deref())
+                        .unwrap_or("Нет активных правил. Включите список, добавьте приложение или подтвердите сети из AllowedIPs при подключении.")
                 },
             );
             for (page, name, n) in [

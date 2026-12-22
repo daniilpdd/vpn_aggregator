@@ -127,7 +127,7 @@ impl Filters {
     }
 
     pub fn activate(policy: &Policy, apps: &[String], luid: u64) -> Result<Option<Self>> {
-        if apps.is_empty() && policy.unavailable.is_empty() {
+        if apps.is_empty() && policy.unavailable.is_empty() && !policy.restrict_dns {
             return Ok(None);
         }
         let session = FWPM_SESSION0 {
@@ -170,6 +170,18 @@ impl Filters {
             }
             for &net in &policy.unavailable {
                 filters.block_net(net)?;
+            }
+            if policy.restrict_dns {
+                // Prevent the Windows resolver from racing a physical adapter's
+                // DNS server. These are native block filters, no callout needed.
+                let port = condition(
+                    FWPM_CONDITION_IP_REMOTE_PORT,
+                    FWP_UINT16,
+                    FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                );
+                for layer in AUTH {
+                    filters.block_other_interfaces(layer, port, luid)?;
+                }
             }
             win_code(FwpmTransactionCommit0(handle))?;
             Ok(Some(filters))
@@ -236,7 +248,7 @@ impl Filters {
         &self,
         policy: &Policy,
         id: &Allocation<FWP_BYTE_BLOB>,
-        mut luid: u64,
+        luid: u64,
     ) -> Result<()> {
         let app = condition(
             FWPM_CONDITION_ALE_APP_ID,
@@ -251,23 +263,32 @@ impl Filters {
             }
             // Do not silently fall back to a physical adapter if a binding
             // was skipped or the profile lacks this address family.
-            let mut other = condition(
-                FWPM_CONDITION_IP_LOCAL_INTERFACE,
-                FWP_UINT64,
-                FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
-            );
-            other.matchType = FWP_MATCH_NOT_EQUAL;
-            let mut external = condition(
-                FWPM_CONDITION_FLAGS,
-                FWP_UINT32,
-                FWP_CONDITION_VALUE0_0 {
-                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-                },
-            );
-            external.matchType = FWP_MATCH_FLAGS_NONE_SET;
-            self.add(AUTH[index], &mut [app, other, external], None)?;
+            self.block_other_interfaces(AUTH[index], app, luid)?;
         }
         Ok(())
+    }
+
+    fn block_other_interfaces(
+        &self,
+        layer: GUID,
+        scope: FWPM_FILTER_CONDITION0,
+        mut luid: u64,
+    ) -> Result<()> {
+        let mut other = condition(
+            FWPM_CONDITION_IP_LOCAL_INTERFACE,
+            FWP_UINT64,
+            FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
+        );
+        other.matchType = FWP_MATCH_NOT_EQUAL;
+        let mut external = condition(
+            FWPM_CONDITION_FLAGS,
+            FWP_UINT32,
+            FWP_CONDITION_VALUE0_0 {
+                uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+            },
+        );
+        external.matchType = FWP_MATCH_FLAGS_NONE_SET;
+        self.add(layer, &mut [scope, other, external], None)
     }
 
     fn block_net(&self, net: IpNet) -> Result<()> {
