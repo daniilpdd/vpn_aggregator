@@ -473,13 +473,16 @@ fn desktop_tray_and_close() {
             hwnd
         };
         let hwnd = find(child.0.id());
-        let icon = NOTIFYICONIDENTIFIER {
-            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: hwnd,
-            uID: ID as u32,
-            ..Default::default()
+        let icon_present = |hwnd| {
+            let icon = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: hwnd,
+                uID: ID as u32,
+                ..Default::default()
+            };
+            Shell_NotifyIconGetRect(&icon, &mut Default::default()) >= 0
         };
-        until(|| Shell_NotifyIconGetRect(&icon, &mut Default::default()) >= 0);
+        until(|| icon_present(hwnd));
         thread::sleep(Duration::from_millis(450));
         assert_ne!(
             PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0),
@@ -497,7 +500,7 @@ fn desktop_tray_and_close() {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         assert_eq!(pid, child.0.id());
-        assert!(Shell_NotifyIconGetRect(&icon, &mut Default::default()) >= 0);
+        assert!(icon_present(hwnd));
         assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
         until(|| IsWindowVisible(hwnd) == 0);
         finish(spawn(other_dir.path()));
@@ -558,7 +561,23 @@ fn desktop_tray_and_close() {
         until(|| IsWindowVisible(hwnd) == 0);
         exit(hwnd, child);
         let restarted = spawn(dir.path());
-        exit(find(restarted.0.id()), restarted);
+        let hwnd = find(restarted.0.id());
+        until(|| icon_present(hwnd));
+        // Target only our child. Scale the button centre from the default
+        // 960 × 680 layout without moving the system cursor.
+        let mut client = Default::default();
+        assert_ne!(GetClientRect(hwnd, &mut client), 0);
+        let x = client.right * 90 / 960;
+        let y = client.bottom * 642 / 680;
+        let point = ((y << 16) | x) as isize;
+        // Wait for the first layout before posting the whole click together.
+        // A pause after WM_MOUSEMOVE lets Windows send WM_MOUSELEAVE.
+        thread::sleep(Duration::from_millis(450));
+        assert_ne!(PostMessageW(hwnd, WM_MOUSEMOVE, 0, point), 0);
+        assert_ne!(PostMessageW(hwnd, WM_LBUTTONDOWN, 1, point), 0);
+        assert_ne!(PostMessageW(hwnd, WM_LBUTTONUP, 0, point), 0);
+        finish(restarted);
+        until(|| !icon_present(hwnd));
     }
 }
 
