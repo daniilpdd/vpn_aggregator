@@ -101,8 +101,9 @@ pub fn install() -> Result<String> {
 }
 
 fn required_service() -> Result<Service> {
-    existing(SERVICE_QUERY_STATUS | SERVICE_START)?
-        .context("Откройте «Приложения» и установите драйвер WFP от имени администратора")
+    existing(SERVICE_QUERY_STATUS | SERVICE_START)?.context(
+        "Откройте «Каталог» → «Приложения» и установите драйвер WFP от имени администратора",
+    )
 }
 
 pub(super) fn check_installed() -> Result<()> {

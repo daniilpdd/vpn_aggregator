@@ -1,4 +1,4 @@
-//! Per-profile WireGuard snapshots protected by Windows DPAPI for the current user.
+//! WireGuard catalog snapshots protected by Windows DPAPI for the current user.
 use crate::wireguard;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};

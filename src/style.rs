@@ -136,17 +136,12 @@ pub fn nav(ui: &mut Ui, index: usize, name: &str, selected: bool) -> bool {
             }
         }
         2 => {
-            p.circle_stroke(c, 8., st);
-            p.line_segment([c - vec2(8., 0.), c + vec2(8., 0.)], st);
-            p.add(Shape::ellipse_stroke(c, vec2(3.5, 8.), st));
-        }
-        4 => {
             for (dy, dx) in [(-6., -3.), (0., 4.), (6., -2.)] {
                 p.line_segment([c + vec2(-8., dy), c + vec2(8., dy)], st);
                 p.circle_filled(c + vec2(dx, dy), 2.6, fg);
             }
         }
-        5 => {
+        3 => {
             p.line_segment([c + vec2(0., -8.), c + vec2(0., 4.)], st);
             for dx in [-5., 5.] {
                 p.line_segment([c + vec2(dx, -1.), c + vec2(0., 4.)], st);
@@ -289,6 +284,15 @@ fn dashboard_status_and_units() {
         tx: 2,
     };
     assert_eq!(status_text(true, Some(s)), "Подключено");
+    let mut waiting = Stats {
+        state: State::Idle,
+        handshake: None,
+        tx: 0,
+        rx: 0,
+    };
+    assert_eq!(status_text(true, Some(waiting)), "Ожидание handshake");
+    waiting.tx = 1;
+    assert_eq!(status_text(true, Some(waiting)), "Нет ответа");
     assert_eq!(
         status_text(
             true,

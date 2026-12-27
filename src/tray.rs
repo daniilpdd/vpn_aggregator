@@ -15,15 +15,16 @@ const PROFILE_BASE: usize = 100;
 
 #[derive(Clone, Default)]
 struct Menu {
-    names: Vec<(String, Mode)>,
-    active: usize,
+    names: Vec<(u64, String, Mode)>,
+    active: Option<u64>,
     busy: bool,
 }
 
 impl Menu {
-    fn selection(&self, command: usize) -> Option<usize> {
+    fn selection(&self, command: usize) -> Option<u64> {
         let index = command.checked_sub(PROFILE_BASE)?;
-        (!self.busy && index != self.active && index < self.names.len()).then_some(index)
+        let id = self.names.get(index)?.0;
+        (!self.busy && Some(id) != self.active).then_some(id)
     }
 }
 
@@ -31,7 +32,7 @@ impl Menu {
 // while opening a popup: TrackPopupMenu pumps nested window messages.
 struct State {
     menu: Menu,
-    request: Option<usize>,
+    request: Option<u64>,
     exit: bool,
 }
 thread_local! {
@@ -71,26 +72,26 @@ impl Tray {
     pub fn update(&self, profiles: &Profiles, busy: bool) {
         STATE.with_borrow_mut(|slot| {
             if let Some(state) = slot {
-                state.menu.active = profiles.active;
+                state.menu.active = profiles.selected;
                 state.menu.busy = busy;
                 if !state
                     .menu
                     .names
                     .iter()
-                    .map(|(name, mode)| (name, *mode))
-                    .eq(profiles.items.iter().map(|p| (&p.name, p.mode)))
+                    .map(|(id, name, mode)| (*id, name, *mode))
+                    .eq(profiles.items.iter().map(|p| (p.id, &p.name, p.mode)))
                 {
                     state.menu.names = profiles
                         .items
                         .iter()
-                        .map(|p| (p.name.clone(), p.mode))
+                        .map(|p| (p.id, p.name.clone(), p.mode))
                         .collect();
                 }
             }
         });
     }
 
-    pub fn take_request(&self) -> Option<usize> {
+    pub fn take_request(&self) -> Option<u64> {
         STATE.with_borrow_mut(|slot| slot.as_mut()?.request.take())
     }
 
@@ -206,9 +207,9 @@ fn menu(hwnd: HWND) {
         AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
         if !profiles.names.is_empty() {
             AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, windows_sys::w!("Профили"));
-            for (i, (name, mode)) in profiles.names.iter().enumerate() {
+            for (i, (id, name, mode)) in profiles.names.iter().enumerate() {
                 let mut flags = MF_STRING;
-                if i == profiles.active {
+                if Some(*id) == profiles.active {
                     flags |= MF_CHECKED;
                 }
                 if profiles.busy {
@@ -241,13 +242,16 @@ fn menu(hwnd: HWND) {
         );
         DestroyMenu(popup);
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        if let Some(index) = profiles.selection(choice as usize) {
+        if let Some(id) = profiles.selection(choice as usize) {
             let queued = STATE.with_borrow_mut(|slot| {
                 let state = slot.as_mut()?;
-                if state.menu.busy || state.menu.names != profiles.names {
+                if state.menu.busy
+                    || state.menu.names != profiles.names
+                    || state.menu.active != profiles.active
+                {
                     return None;
                 }
-                state.request = Some(index);
+                state.request = Some(id);
                 state.menu.busy = true;
                 Some(())
             });
@@ -365,9 +369,9 @@ fn desktop_tray_and_close() {
     std::fs::create_dir(&folder).unwrap();
     let settings = folder.join("settings.json");
     let mut profiles = Profiles::default();
-    profiles.create("Home & Office", false).unwrap();
-    profiles.current_mut().mode = Mode::Exclude;
-    profiles.select(0).unwrap();
+    profiles.create("Основной", None).unwrap();
+    let office = profiles.create("Home & Office", None).unwrap();
+    profiles.get_mut(office).unwrap().mode = Mode::Exclude;
     std::fs::write(&settings, serde_json::to_vec(&profiles).unwrap()).unwrap();
     // Test the local release build rather than a potentially older distribution.
     let exe =
@@ -431,7 +435,8 @@ fn desktop_tray_and_close() {
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Profiles>(&b).ok())
                     .is_some_and(|s| {
-                        s.active == index && s.current().mode == profiles.items[index].mode
+                        s.selected == Some(profiles.items[index].id)
+                            && s.selected().unwrap().mode == profiles.items[index].mode
                     })
             });
             assert_eq!(IsWindowVisible(hwnd), 0);
@@ -460,4 +465,22 @@ fn desktop_tray_and_close() {
         until(|| child.0.try_wait().unwrap().is_some());
         assert!(child.0.wait().unwrap().success());
     }
+}
+
+#[test]
+fn menu_returns_stable_ids_only_when_available() {
+    let mut m = Menu::default();
+    assert_eq!(m.selection(PROFILE_BASE), None);
+    m.names = vec![
+        (20, "A".into(), Mode::Selective),
+        (7, "B".into(), Mode::Exclude),
+    ];
+    m.active = Some(20);
+    assert_eq!(m.selection(PROFILE_BASE), None);
+    assert_eq!(m.selection(PROFILE_BASE + 1), Some(7));
+    m.names.pop();
+    assert_eq!(m.selection(PROFILE_BASE + 1), None);
+    m.busy = true;
+    m.active = None;
+    assert_eq!(m.selection(PROFILE_BASE), None);
 }
