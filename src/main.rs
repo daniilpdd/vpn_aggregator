@@ -32,6 +32,8 @@ use vpn_aggregator::{
     windows,
 };
 
+const EXIT_LABEL: &str = "Отключить и выйти";
+
 fn main() -> eframe::Result {
     launch(
         std::env::args_os().skip(1),
@@ -456,10 +458,7 @@ impl App {
                 if secondary(ui, "Отмена") {
                     ui.close();
                 }
-                if ui
-                    .button(RichText::new("Отключить и выйти").color(RED))
-                    .clicked()
-                {
+                if ui.button(RichText::new(EXIT_LABEL).color(RED)).clicked() {
                     self.begin_exit();
                     ctx.request_repaint();
                 }
@@ -878,13 +877,13 @@ impl App {
                 });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(7.);
-                    if let Some(tray) = &self.tray
-                        && ui
-                            .button(RichText::new("Свернуть в трей").color(INK))
-                            .clicked()
-                        && !tray.hide()
+                    if ui
+                        .button(RichText::new(EXIT_LABEL).color(RED))
+                        .on_hover_text("Отключить VPN и выйти из приложения")
+                        .clicked()
                     {
-                        self.note = Some(("Не удалось добавить значок в трей.".into(), RED));
+                        self.begin_exit();
+                        ctx.request_repaint();
                     }
                     ui.add_space(6.);
                     ui.label(
@@ -894,6 +893,9 @@ impl App {
                     );
                 });
             });
+        if self.exiting.is_some() {
+            return;
+        }
         CentralPanel::default()
             .frame(Frame::new().fill(CANVAS).inner_margin(26))
             .show(ctx, |ui| {
@@ -1085,14 +1087,8 @@ fn unavailable_tray_requires_explicit_exit() {
     }
 }
 
-#[test]
-fn installer_started_still_closes_the_window() {
-    let ctx = Context::default();
-    let mut app = App {
-        task: Some(queued_task(Event::InstallerStarted)),
-        ..Default::default()
-    };
-    app.poll(&ctx);
+#[cfg(test)]
+fn assert_exit_completes(app: &mut App, ctx: &Context) {
     assert!(instance::exiting());
     let start = Instant::now();
     while !app.exiting.as_ref().unwrap().is_finished() {
@@ -1106,6 +1102,84 @@ fn installer_started_still_closes_the_window() {
             .contains(&ViewportCommand::Close)
     );
     app.shutdown().unwrap();
+}
+
+#[test]
+fn installer_started_still_closes_the_window() {
+    let ctx = Context::default();
+    let mut app = App {
+        task: Some(queued_task(Event::InstallerStarted)),
+        ..Default::default()
+    };
+    app.poll(&ctx);
+    assert_exit_completes(&mut app, &ctx);
+}
+
+#[test]
+fn sidebar_exit_without_tray_or_profiles() {
+    for page in Page::ALL {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = App {
+            page,
+            ..Default::default()
+        };
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(810., 560.))),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        let label = |text: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let version = label(concat!("WireGuard   /   v", env!("CARGO_PKG_VERSION"))).unwrap();
+        let button = label("Отключить и выйти").unwrap();
+        assert!(
+            button.top() > version.bottom() && button.right() < 212.,
+            "{page:?}"
+        );
+        assert!(label("Свернуть в трей").is_none());
+        click_test_button(&ctx, "Отключить и выйти", |ctx| {
+            app.draw(ctx)
+        });
+        assert!(!app.confirm_exit && app.exiting.is_some());
+        assert_exit_completes(&mut app, &ctx);
+    }
+}
+
+#[test]
+fn sidebar_exit_waits_for_operation_and_ignores_repeated_exit() {
+    let ctx = Context::default();
+    theme(&ctx);
+    let mut app = App::default();
+    let (release, wait) = mpsc::channel();
+    app.lifecycle(&ctx, "test", move || {
+        wait.recv()?;
+        Ok(Event::Message(String::new()))
+    });
+    click_test_button(&ctx, "Отключить и выйти", |ctx| {
+        app.draw(ctx)
+    });
+    let worker = app.exiting.as_ref().unwrap().thread().id();
+    assert!(app.task.is_none() && !app.confirm_exit);
+    let output = ctx.run(close_input(), |ctx| {
+        assert!(app.handle_exit(ctx, true, |_| panic!("unexpected hide")));
+    });
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    let job = app.exiting.as_ref().unwrap();
+    assert_eq!(job.thread().id(), worker);
+    assert!(!job.is_finished());
+    release.send(()).unwrap();
+    assert_exit_completes(&mut app, &ctx);
 }
 
 #[test]
