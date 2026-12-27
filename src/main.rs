@@ -206,6 +206,7 @@ impl Default for ServerFields {
 struct App {
     updates: update_ui::Updates,
     exiting: Option<std::thread::JoinHandle<Result<()>>>,
+    confirm_exit: bool,
     tray: Option<tray::Tray>,
     settings: Profiles,
     profile_name: String,
@@ -292,6 +293,7 @@ impl App {
     }
 
     fn begin_exit(&mut self) {
+        self.confirm_exit = false;
         if let Some(tray) = &self.tray {
             tray.update(&self.settings, true);
         }
@@ -301,9 +303,24 @@ impl App {
     }
 
     fn exit_frame(&mut self, ctx: &Context) -> bool {
+        let tray_exit = self.tray.as_ref().is_some_and(tray::Tray::exit_requested);
+        self.handle_exit(ctx, tray_exit, |tray| tray.is_some_and(tray::Tray::hide))
+    }
+
+    fn handle_exit(
+        &mut self,
+        ctx: &Context,
+        tray_exit: bool,
+        hide: impl FnOnce(Option<&tray::Tray>) -> bool,
+    ) -> bool {
         let close = ctx.input(|i| i.viewport().close_requested());
         if self.exiting.is_none() {
-            if !close && !self.tray.as_ref().is_some_and(tray::Tray::exit_requested) {
+            if !tray_exit {
+                if close {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.confirm_exit = !hide(self.tray.as_ref());
+                }
+                // A hidden window may only get this frame to collect a worker result.
                 return false;
             }
             self.begin_exit();
@@ -322,6 +339,28 @@ impl App {
             });
         }
         true
+    }
+
+    fn confirm_exit_without_tray(&mut self, ctx: &Context) {
+        let response = Modal::new(Id::new("exit_without_tray")).show(ctx, |ui| {
+            title(ui, "Значок в трее недоступен");
+            label(ui, "Завершить работу приложения?");
+            ui.horizontal(|ui| {
+                if secondary(ui, "Отмена") {
+                    ui.close();
+                }
+                if ui
+                    .button(RichText::new("Отключить и выйти").color(RED))
+                    .clicked()
+                {
+                    self.begin_exit();
+                    ctx.request_repaint();
+                }
+            });
+        });
+        if response.should_close() {
+            self.confirm_exit = false;
+        }
     }
 
     fn shutdown(&mut self) -> Result<()> {
@@ -1689,12 +1728,18 @@ impl eframe::App for App {
                         });
                 });
             });
-        self.review_routes(ctx);
-        self.confirm_source_removal(ctx);
+        if self.confirm_exit {
+            self.confirm_exit_without_tray(ctx);
+        } else {
+            self.review_routes(ctx);
+            self.confirm_source_removal(ctx);
+        }
         if let Some(tray) = &self.tray {
             tray.update(
                 &self.settings,
                 self.task.is_some()
+                    || self.confirm_exit
+                    || self.exiting.is_some()
                     || self.load_failed
                     || self.review.is_some()
                     || self.delete_source.is_some()
@@ -1745,6 +1790,42 @@ fn exclusion_screens_show_the_direct_path_and_ip_match() {
     }
 }
 
+#[cfg(test)]
+fn click_test_button(ctx: &Context, caption: &str, mut draw: impl FnMut(&Context)) {
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 680.))),
+                events,
+                ..Default::default()
+            },
+            &mut draw,
+        )
+    };
+    // A modal needs a sizing pass before its buttons can be located.
+    frame(vec![]);
+    let output = frame(vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == caption => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        frame(vec![
+            eframe::egui::Event::PointerMoved(pos),
+            eframe::egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+}
+
 #[test]
 fn dashboard_actions_only_need_a_profile() {
     // Click the rendered buttons using a missing test file so no tunnel can start.
@@ -1756,42 +1837,116 @@ fn dashboard_actions_only_need_a_profile() {
             let mut app = App::default();
             app.settings.current_mut().profile =
                 selected.then(|| Config::Legacy(temp.path().join("missing.conf")));
-            let mut frame = |events| {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 680.))),
-                    events,
-                    ..Default::default()
-                };
-                ctx.run(input, |ctx| {
-                    CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
-                })
-            };
-            let output = frame(vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == caption => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            for pressed in [true, false] {
-                frame(vec![
-                    eframe::egui::Event::PointerMoved(pos),
-                    eframe::egui::Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ]);
-            }
+            click_test_button(&ctx, caption, |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
+            });
             assert_eq!(app.task.is_some(), selected, "{caption}");
         }
     }
 }
+
+#[cfg(test)]
+fn close_input() -> RawInput {
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    input
+}
+
+#[cfg(test)]
+fn queued_task(event: Event) -> Task {
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(event)).unwrap();
+    Task {
+        label: "test",
+        wait_on_exit: true,
+        rx,
+    }
+}
+
+#[test]
+fn closing_to_tray_keeps_the_pending_result() {
+    let ctx = Context::default();
+    let mut app = App {
+        task: Some(queued_task(Event::Message("Готово".into()))),
+        ..Default::default()
+    };
+    let mut hidden = false;
+    let output = ctx.run(close_input(), |ctx| {
+        assert!(!app.handle_exit(ctx, false, |_| {
+            hidden = true;
+            true
+        }));
+        assert!(app.task.is_some());
+        app.poll(ctx);
+    });
+    assert!(hidden && !app.confirm_exit && app.exiting.is_none());
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    assert_eq!(app.note.unwrap().0, "Готово");
+}
+
+#[test]
+fn unavailable_tray_requires_explicit_exit() {
+    for (simulate_failure, caption) in [(false, "Отмена"), (true, "Отключить и выйти")]
+    {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = App {
+            task: Some(queued_task(Event::Message("Готово".into()))),
+            ..Default::default()
+        };
+        let output = ctx.run(close_input(), |ctx| {
+            if simulate_failure {
+                assert!(!app.handle_exit(ctx, false, |_| false));
+            } else {
+                assert!(!app.exit_frame(ctx));
+            }
+        });
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(app.confirm_exit && app.exiting.is_none() && app.task.is_some());
+        click_test_button(&ctx, caption, |ctx| app.confirm_exit_without_tray(ctx));
+        assert!(!app.confirm_exit, "{caption}");
+        let exiting = caption == "Отключить и выйти";
+        assert_eq!(app.exiting.is_some(), exiting);
+        assert_eq!(app.task.is_none(), exiting);
+        app.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn installer_started_still_closes_the_window() {
+    let ctx = Context::default();
+    let mut app = App {
+        task: Some(queued_task(Event::InstallerStarted)),
+        ..Default::default()
+    };
+    app.poll(&ctx);
+    let start = Instant::now();
+    while !app.exiting.as_ref().unwrap().is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let output = ctx.run(RawInput::default(), |ctx| assert!(app.exit_frame(ctx)));
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close)
+    );
+    app.shutdown().unwrap();
+}
+
 #[test]
 fn closing_defers_window_destruction_until_the_pending_job_finishes() {
     let ctx = Context::default();
@@ -1801,15 +1956,13 @@ fn closing_defers_window_destruction_until_the_pending_job_finishes() {
         wait.recv()?;
         Ok(Event::Message(String::new()))
     });
-    for _ in 0..2 {
-        let mut input = RawInput::default();
-        input
-            .viewports
-            .get_mut(&ViewportId::ROOT)
-            .unwrap()
-            .events
-            .push(ViewportEvent::Close);
-        let output = ctx.run(input, |ctx| assert!(app.exit_frame(ctx)));
+    let mut worker = None;
+    for tray_exit in [true, false] {
+        let output = ctx.run(close_input(), |ctx| {
+            assert!(app.handle_exit(ctx, tray_exit, |_| panic!("unexpected hide")));
+        });
+        let id = app.exiting.as_ref().unwrap().thread().id();
+        assert_eq!(*worker.get_or_insert(id), id);
         assert!(
             output.viewport_output[&ViewportId::ROOT]
                 .commands
