@@ -73,12 +73,16 @@ pub(crate) fn tunnel_remains(luid: NET_LUID_LH) -> io::Result<bool> {
     if tunnel_status(luid)? {
         return Ok(true);
     }
+    with_routes(|rows| has_routes(rows, luid))
+}
+
+pub(crate) fn with_routes<T>(read: impl FnOnce(&[MIB_IPFORWARD_ROW2]) -> T) -> io::Result<T> {
     let mut table = std::ptr::null_mut();
     // SAFETY: IP Helper supplies NumEntries contiguous rows, including both
     // address families. No borrowed row escapes the allocation.
     unsafe {
         match GetIpForwardTable2(AF_UNSPEC, &mut table) {
-            ERROR_NOT_FOUND => return Ok(false),
+            ERROR_NOT_FOUND => return Ok(read(&[])),
             0 if !table.is_null() => {}
             0 => return Err(io::Error::other("Windows не вернула таблицу маршрутов")),
             code => return Err(io::Error::from_raw_os_error(code as i32)),
@@ -87,9 +91,9 @@ pub(crate) fn tunnel_remains(luid: NET_LUID_LH) -> io::Result<bool> {
             std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
             (*table).NumEntries as usize,
         );
-        let remains = has_routes(rows, luid);
+        let result = read(rows);
         FreeMibTable(table.cast());
-        Ok(remains)
+        Ok(result)
     }
 }
 
