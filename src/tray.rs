@@ -1,7 +1,6 @@
 //! The eframe window and notification icon share the Win32 UI thread.
 //! No second event loop or pointer into the movable App is needed.
 use crate::profiles::Profiles;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, ptr};
 use vpn_aggregator::routes::Mode;
 use windows_sys::Win32::{
@@ -42,11 +41,7 @@ thread_local! {
 pub struct Tray(HWND);
 
 impl Tray {
-    pub fn attach(window: &eframe::CreationContext<'_>) -> Option<Self> {
-        let RawWindowHandle::Win32(raw) = window.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        let hwnd = raw.hwnd.get() as HWND;
+    pub fn attach(hwnd: HWND) -> Option<Self> {
         // SAFETY: the live top-level HWND belongs to this thread. The callback
         // only carries the registered message ID, never a borrowed Rust pointer.
         unsafe {
@@ -175,13 +170,43 @@ fn hide(hwnd: HWND) -> bool {
     true
 }
 
-fn show(hwnd: HWND) {
+pub(crate) fn show(hwnd: HWND) {
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            foreground_or_flash(
+                || SetForegroundWindow(hwnd) != 0,
+                || {
+                    FlashWindowEx(&FLASHWINFO {
+                        cbSize: size_of::<FLASHWINFO>() as u32,
+                        hwnd,
+                        dwFlags: FLASHW_TRAY,
+                        uCount: 3,
+                        dwTimeout: 0,
+                    });
+                },
+            );
+        }
+    }
+}
+
+fn foreground_or_flash(focus: impl FnOnce() -> bool, flash: impl FnOnce()) {
+    if !focus() {
+        flash();
+    }
+}
+
+#[test]
+fn flash_only_when_foreground_denied() {
+    for allowed in [true, false] {
+        let mut flashed = false;
+        foreground_or_flash(|| allowed, || flashed = true);
+        assert_eq!(flashed, !allowed);
     }
 }
 
@@ -263,6 +288,7 @@ fn menu(hwnd: HWND) {
             show(hwnd);
         }
         if choice == 2 {
+            crate::instance::begin_exit();
             // Record exit before waking the hidden window. A pending profile
             // command must not race shutdown or reconnect on the next frame.
             STATE.with_borrow_mut(|slot| {
@@ -337,7 +363,23 @@ pub fn icon() -> eframe::egui::IconData {
 }
 
 #[test]
-#[ignore = "opens an isolated release window with two profiles and no VPN configuration"]
+#[ignore = "child of desktop_tray_and_close"]
+fn desktop_child() {
+    let Ok(scope) = std::env::var("VPN_AGGREGATOR_TEST_SCOPE") else {
+        return;
+    };
+    crate::launch(
+        std::iter::empty(),
+        &format!(".desktop.{scope}"),
+        || unreachable!(),
+        crate::run_ui,
+        crate::instance::Key::activate,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "opens isolated windows with two profiles and no VPN configuration"]
 fn desktop_tray_and_close() {
     use std::{
         process::{Child, Command},
@@ -373,38 +415,71 @@ fn desktop_tray_and_close() {
     let office = profiles.create("Home & Office", None).unwrap();
     profiles.get_mut(office).unwrap().mode = Mode::Exclude;
     std::fs::write(&settings, serde_json::to_vec(&profiles).unwrap()).unwrap();
-    // Test the local release build rather than a potentially older distribution.
-    let exe =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/vpn_aggregator.exe");
-    let mut child = Isolated(
-        Command::new(exe)
-            .env("LOCALAPPDATA", dir.path())
-            .spawn()
-            .unwrap(),
-    );
-    // Post only to the window owned by this test process.
+    // The test entry point and the scope override don't exist in the product.
+    let spawn = |root: &std::path::Path| {
+        Isolated(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tray::desktop_child", "--nocapture"])
+                .env("VPN_AGGREGATOR_TEST_SCOPE", root.file_name().unwrap())
+                .env("LOCALAPPDATA", root)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let finish = |mut client: Isolated| {
+        until(|| client.0.try_wait().unwrap().is_some());
+        assert!(client.0.wait().unwrap().success());
+    };
+    let mut clients = (0..3).map(|_| spawn(dir.path())).collect::<Vec<_>>();
+    // Only the owner survives the initial race.
+    until(|| {
+        clients
+            .iter_mut()
+            .filter_map(|c| c.0.try_wait().unwrap())
+            .count()
+            == 2
+    });
+    let owner = clients
+        .iter_mut()
+        .position(|c| c.0.try_wait().unwrap().is_none())
+        .unwrap();
+    let mut child = clients.swap_remove(owner);
+    for client in clients {
+        finish(client);
+    }
     unsafe {
-        let mut hwnd = ptr::null_mut();
-        until(|| {
-            let mut cursor = ptr::null_mut();
-            loop {
-                cursor = FindWindowExW(
-                    ptr::null_mut(),
-                    cursor,
-                    ptr::null(),
-                    windows_sys::w!("VPN Aggregator"),
-                );
-                if cursor.is_null() {
-                    return false;
+        let find = |pid: u32| {
+            let mut hwnd = ptr::null_mut();
+            until(|| {
+                let mut cursor = ptr::null_mut();
+                loop {
+                    cursor = FindWindowExW(
+                        ptr::null_mut(),
+                        cursor,
+                        ptr::null(),
+                        windows_sys::w!("VPN Aggregator"),
+                    );
+                    if cursor.is_null() {
+                        return false;
+                    }
+                    let mut actual = 0;
+                    GetWindowThreadProcessId(cursor, &mut actual);
+                    if actual == pid && IsWindowVisible(cursor) != 0 {
+                        hwnd = cursor;
+                        return true;
+                    }
                 }
-                let mut pid = 0;
-                GetWindowThreadProcessId(cursor, &mut pid);
-                if pid == child.0.id() && IsWindowVisible(cursor) != 0 {
-                    hwnd = cursor;
-                    return true;
-                }
-            }
-        });
+            });
+            hwnd
+        };
+        let hwnd = find(child.0.id());
+        let icon = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: ID as u32,
+            ..Default::default()
+        };
+        until(|| Shell_NotifyIconGetRect(&icon, &mut Default::default()) >= 0);
         thread::sleep(Duration::from_millis(450));
         assert_ne!(
             PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0),
@@ -412,8 +487,24 @@ fn desktop_tray_and_close() {
         );
         until(|| IsWindowVisible(hwnd) == 0);
         assert!(child.0.try_wait().unwrap().is_none());
-        let ui_thread = GetWindowThreadProcessId(hwnd, ptr::null_mut());
-        let open_menu = || {
+        let restored = || IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = spawn(other_dir.path());
+        let other_hwnd = find(other.0.id());
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        finish(spawn(dir.path()));
+        until(restored);
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        assert_eq!(pid, child.0.id());
+        assert!(Shell_NotifyIconGetRect(&icon, &mut Default::default()) >= 0);
+        assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        until(|| IsWindowVisible(hwnd) == 0);
+        finish(spawn(other_dir.path()));
+        assert_ne!(IsWindowVisible(other_hwnd), 0);
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        let open_menu = |hwnd| {
+            let ui_thread = GetWindowThreadProcessId(hwnd, ptr::null_mut());
             assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_RBUTTONUP as isize), 0);
             until(|| {
                 let mut info = GUITHREADINFO {
@@ -423,8 +514,14 @@ fn desktop_tray_and_close() {
                 GetGUIThreadInfo(ui_thread, &mut info) != 0 && info.hwndMenuOwner == hwnd
             });
         };
+        let exit = |hwnd, client| {
+            open_menu(hwnd);
+            assert_ne!(PostMessageW(hwnd, WM_CHAR, 'в' as usize, 1), 0);
+            finish(client);
+        };
+        exit(other_hwnd, other);
         for index in [1, 0] {
-            open_menu();
+            open_menu(hwnd);
             // Send the menu mnemonic only to our child, not the current desktop focus.
             assert_ne!(PostMessageW(hwnd, WM_CHAR, b'1' as usize + index, 1), 0);
             until(|| {
@@ -442,7 +539,6 @@ fn desktop_tray_and_close() {
             assert_eq!(IsWindowVisible(hwnd), 0);
             thread::sleep(Duration::from_millis(150));
         }
-        let restored = || IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
         assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
         until(restored);
         for (msg, command) in [(WM_CLOSE, 0), (WM_SYSCOMMAND, SC_CLOSE as usize)] {
@@ -452,7 +548,7 @@ fn desktop_tray_and_close() {
             if msg == WM_CLOSE {
                 assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
             } else {
-                open_menu();
+                open_menu(hwnd);
                 assert_ne!(PostMessageW(hwnd, WM_CHAR, 'о' as usize, 1), 0);
             }
             until(restored);
@@ -460,10 +556,9 @@ fn desktop_tray_and_close() {
         }
         assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
         until(|| IsWindowVisible(hwnd) == 0);
-        open_menu();
-        assert_ne!(PostMessageW(hwnd, WM_CHAR, 'в' as usize, 1), 0);
-        until(|| child.0.try_wait().unwrap().is_some());
-        assert!(child.0.wait().unwrap().success());
+        exit(hwnd, child);
+        let restarted = spawn(dir.path());
+        exit(find(restarted.0.id()), restarted);
     }
 }
 
