@@ -299,6 +299,7 @@ mod tests {
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     const FILE: &[u8] = b"test file only";
+    const PREVIOUS_RELEASE: &str = "0.5.1";
 
     fn signed() -> (Feed, Manifest) {
         let key = Ed25519KeyPair::generate().unwrap();
@@ -427,7 +428,9 @@ mod tests {
         let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist");
         let data = std::fs::read(dist.join("update.json"))?;
         assert!(feed.inspect(&data, VERSION)?.is_none());
-        let release = feed.inspect(&data, "0.0.0")?.context("Нет выпуска")?;
+        let release = feed
+            .inspect(&data, PREVIOUS_RELEASE)?
+            .context("Нет выпуска")?;
         assert_eq!(release.version(), VERSION);
         let file = File::open(dist.join(release.manifest.filename()))?;
         let _verified = release.stage(file, |_| true)?;
@@ -438,7 +441,9 @@ mod tests {
     #[ignore = "downloads the latest installer from GitHub without running it"]
     fn live_published_update() -> Result<()> {
         let feed = Feed::configured();
-        let release = feed.check_for("0.5.0")?.context("Обновление не найдено")?;
+        let release = feed
+            .check_for(PREVIOUS_RELEASE)?
+            .context("Обновление не найдено")?;
         assert_eq!(release.version(), VERSION);
         let _verified = release.download(|_| true)?;
         assert!(feed.check()?.is_none());
