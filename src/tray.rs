@@ -201,7 +201,7 @@ fn menu(hwnd: HWND) {
             popup,
             MF_STRING,
             1,
-            windows_sys::w!("Открыть VPN Aggregator"),
+            windows_sys::w!("&Открыть VPN Aggregator"),
         );
         AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
         if !profiles.names.is_empty() {
@@ -335,12 +335,6 @@ pub fn icon() -> eframe::egui::IconData {
 #[test]
 #[ignore = "opens an isolated release window with two profiles and no VPN configuration"]
 fn desktop_tray_and_close() {
-    desktop_exit(false);
-    desktop_exit(true);
-}
-
-#[cfg(test)]
-fn desktop_exit(from_tray: bool) {
     use std::{
         process::{Child, Command},
         thread,
@@ -415,7 +409,7 @@ fn desktop_exit(from_tray: bool) {
         until(|| IsWindowVisible(hwnd) == 0);
         assert!(child.0.try_wait().unwrap().is_none());
         let ui_thread = GetWindowThreadProcessId(hwnd, ptr::null_mut());
-        for index in [1, 0] {
+        let open_menu = || {
             assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_RBUTTONUP as isize), 0);
             until(|| {
                 let mut info = GUITHREADINFO {
@@ -424,6 +418,9 @@ fn desktop_exit(from_tray: bool) {
                 };
                 GetGUIThreadInfo(ui_thread, &mut info) != 0 && info.hwndMenuOwner == hwnd
             });
+        };
+        for index in [1, 0] {
+            open_menu();
             // Send the menu mnemonic only to our child, not the current desktop focus.
             assert_ne!(PostMessageW(hwnd, WM_CHAR, b'1' as usize + index, 1), 0);
             until(|| {
@@ -440,21 +437,26 @@ fn desktop_exit(from_tray: bool) {
             assert_eq!(IsWindowVisible(hwnd), 0);
             thread::sleep(Duration::from_millis(150));
         }
-        if from_tray {
-            assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_RBUTTONUP as isize), 0);
-            until(|| {
-                let mut info = GUITHREADINFO {
-                    cbSize: size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                GetGUIThreadInfo(ui_thread, &mut info) != 0 && info.hwndMenuOwner == hwnd
-            });
-            assert_ne!(PostMessageW(hwnd, WM_CHAR, 'в' as usize, 1), 0);
-        } else {
-            assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
-            until(|| IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0);
-            assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        let restored = || IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+        assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
+        until(restored);
+        for (msg, command) in [(WM_CLOSE, 0), (WM_SYSCOMMAND, SC_CLOSE as usize)] {
+            assert_ne!(PostMessageW(hwnd, msg, command, 0), 0);
+            until(|| IsWindowVisible(hwnd) == 0);
+            assert!(child.0.try_wait().unwrap().is_none());
+            if msg == WM_CLOSE {
+                assert_ne!(PostMessageW(hwnd, CALLBACK, ID, WM_LBUTTONUP as isize), 0);
+            } else {
+                open_menu();
+                assert_ne!(PostMessageW(hwnd, WM_CHAR, 'о' as usize, 1), 0);
+            }
+            until(restored);
+            assert!(child.0.try_wait().unwrap().is_none());
         }
+        assert_ne!(PostMessageW(hwnd, WM_CLOSE, 0, 0), 0);
+        until(|| IsWindowVisible(hwnd) == 0);
+        open_menu();
+        assert_ne!(PostMessageW(hwnd, WM_CHAR, 'в' as usize, 1), 0);
         until(|| child.0.try_wait().unwrap().is_some());
         assert!(child.0.wait().unwrap().success());
     }
