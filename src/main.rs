@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod catalog_ui;
+mod instance;
 mod profile_ui;
 mod profiles;
 #[cfg(test)]
@@ -32,10 +33,88 @@ use vpn_aggregator::{
 };
 
 fn main() -> eframe::Result {
-    if std::env::args_os().skip(1).eq(["--install-wfp"]) {
-        std::process::exit(install_driver_from_setup());
+    launch(
+        std::env::args_os().skip(1),
+        "",
+        || std::process::exit(install_driver_from_setup()),
+        run_ui,
+        instance::Key::activate,
+    )
+}
+
+fn launch(
+    args: impl Iterator<Item = std::ffi::OsString>,
+    scope: &str,
+    install: impl FnOnce() -> eframe::Result,
+    open: impl FnOnce(&instance::Key) -> eframe::Result,
+    activate: impl FnOnce(&instance::Key) -> std::io::Result<()>,
+) -> eframe::Result {
+    if args.eq(["--install-wfp"]) {
+        return install();
     }
+    let startup_error = |err: std::io::Error| eframe::Error::AppCreation(err.into());
+    let key = instance::Key::new(scope).map_err(startup_error)?;
+    match key.reserve().map_err(startup_error)? {
+        Some(_guard) => open(&key),
+        None => activate(&key).map_err(startup_error),
+    }
+}
+
+#[test]
+fn launch_routes_before_opening_settings() {
+    use std::cell::Cell;
+    let scope = format!(".dispatch.{}", std::process::id());
+    let installed = Cell::new(false);
+    let activated = Cell::new(false);
+    launch(
+        std::iter::empty(),
+        &scope,
+        || unreachable!(),
+        |_| {
+            launch(
+                std::iter::empty(),
+                &scope,
+                || unreachable!(),
+                |_| unreachable!(),
+                |_| {
+                    activated.set(true);
+                    Ok(())
+                },
+            )?;
+            assert!(
+                launch(
+                    std::iter::empty(),
+                    &scope,
+                    || unreachable!(),
+                    |_| unreachable!(),
+                    |_| Err(std::io::ErrorKind::TimedOut.into()),
+                )
+                .is_err()
+            );
+            launch(
+                std::iter::once("--install-wfp".into()),
+                &scope,
+                || {
+                    installed.set(true);
+                    Ok(())
+                },
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert!(installed.get() && activated.get());
+}
+
+fn run_ui(key: &instance::Key) -> eframe::Result {
     let opts = eframe::NativeOptions {
+        #[cfg(test)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        })),
         viewport: ViewportBuilder::default()
             .with_icon(tray::icon())
             .with_inner_size([960., 680.])
@@ -48,8 +127,9 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
+            let hwnd = key.attach(cc)?;
             let mut app = App {
-                tray: tray::Tray::attach(cc),
+                tray: tray::Tray::attach(hwnd),
                 ..Default::default()
             };
             app.spawn(&cc.egui_ctx, "Загрузка настроек", || {
@@ -319,6 +399,7 @@ impl App {
     }
 
     fn begin_exit(&mut self) {
+        instance::begin_exit();
         self.confirm_exit = false;
         if let Some(tray) = &self.tray {
             tray.update(&self.settings, true);
@@ -924,6 +1005,15 @@ fn close_input() -> RawInput {
 }
 
 #[cfg(test)]
+fn focus_input(focused: bool) -> RawInput {
+    RawInput {
+        focused,
+        events: vec![eframe::egui::Event::WindowFocused(focused)],
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 fn queued_task(event: Event) -> Task {
     let (tx, rx) = mpsc::channel();
     tx.send(Ok(event)).unwrap();
@@ -948,7 +1038,6 @@ fn closing_to_tray_keeps_the_pending_result() {
             true
         }));
         assert!(app.task.is_some());
-        app.poll(ctx);
     });
     assert!(hidden && !app.confirm_exit && app.exiting.is_none());
     assert!(
@@ -956,6 +1045,10 @@ fn closing_to_tray_keeps_the_pending_result() {
             .commands
             .contains(&ViewportCommand::CancelClose)
     );
+    let _ = ctx.run(focus_input(true), |ctx| {
+        assert!(!app.exit_frame(ctx));
+        app.poll(ctx);
+    });
     assert_eq!(app.note.unwrap().0, "Готово");
 }
 
@@ -985,6 +1078,7 @@ fn unavailable_tray_requires_explicit_exit() {
         click_test_button(&ctx, caption, |ctx| app.confirm_exit_without_tray(ctx));
         assert!(!app.confirm_exit, "{caption}");
         let exiting = caption == "Отключить и выйти";
+        assert_eq!(instance::exiting(), exiting);
         assert_eq!(app.exiting.is_some(), exiting);
         assert_eq!(app.task.is_none(), exiting);
         app.shutdown().unwrap();
@@ -999,6 +1093,7 @@ fn installer_started_still_closes_the_window() {
         ..Default::default()
     };
     app.poll(&ctx);
+    assert!(instance::exiting());
     let start = Instant::now();
     while !app.exiting.as_ref().unwrap().is_finished() {
         assert!(start.elapsed() < Duration::from_secs(5));

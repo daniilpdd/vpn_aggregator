@@ -1,5 +1,85 @@
 use super::*;
 
+// Launch this test twice from the same Windows account, once via an ordinary
+// shortcut and once elevated. No settings are read or written in either process.
+#[test]
+#[ignore = "requires two interactive launches with different integrity levels"]
+fn desktop_shortcut() {
+    use std::{cell::Cell, rc::Rc};
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    struct Editor {
+        app: App,
+        hwnd: HWND,
+        selected: u64,
+        editing: u64,
+        passed: Rc<Cell<bool>>,
+        start: Instant,
+    }
+    impl eframe::App for Editor {
+        fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.disable();
+                self.app.profiles(ui);
+            });
+            if instance::ACTIVATED.get() {
+                assert!(unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 });
+                assert_eq!(self.app.page, Page::Profiles);
+                assert_eq!(self.app.settings.selected, Some(self.selected));
+                assert_eq!(self.app.editing, Some(self.editing));
+                assert_eq!(self.app.profile_name, "Черновик");
+                self.passed.set(true);
+            }
+            if self.passed.get() || self.start.elapsed() > Duration::from_secs(60) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+    launch(
+        std::iter::empty(),
+        ".test.shortcut",
+        || unreachable!(),
+        |key| {
+            let passed = Rc::new(Cell::new(false));
+            let opts = eframe::NativeOptions {
+                event_loop_builder: Some(Box::new(|builder| {
+                    builder.with_any_thread(true);
+                })),
+                ..Default::default()
+            };
+            eframe::run_native(
+                "VPN Aggregator — проверка ярлыка",
+                opts,
+                Box::new(|cc| {
+                    theme(&cc.egui_ctx);
+                    let hwnd = key.attach(cc)?;
+                    let mut app = App::default();
+                    let selected = app.settings.create("Дом", None)?;
+                    let editing = app.settings.create("Работа", None)?;
+                    app.settings.selected = Some(selected);
+                    app.editing = Some(editing);
+                    app.page = Page::Profiles;
+                    app.profile_name = "Черновик".into();
+                    Ok(Box::new(Editor {
+                        app,
+                        hwnd,
+                        selected,
+                        editing,
+                        passed: passed.clone(),
+                        start: Instant::now(),
+                    }))
+                }),
+            )?;
+            assert!(passed.get(), "Владелец не получил запрос показа");
+            Ok(())
+        },
+        instance::Key::activate,
+    )
+    .unwrap();
+}
+
 fn output(ctx: &Context, mut draw: impl FnMut(&Context)) -> String {
     let mut render = || {
         ctx.run(
@@ -239,6 +319,10 @@ fn cancel_profile_review() -> Result<()> {
         assert!(plan.profile_routes().is_some());
         app.switching = Some(b);
         delivered(&mut app, &ctx, Event::Review(Box::new(plan)));
+        for focused in [false, true] {
+            let _ = ctx.run(focus_input(focused), |ctx| app.review_routes(ctx));
+        }
+        assert!(app.review.is_some() && app.task.is_none() && app.switching == Some(b));
         click_test_button(&ctx, "Отмена", |ctx| app.review_routes(ctx));
         assert!(app.review.is_none() && app.task.is_none() && app.switching.is_none());
         assert_eq!(app.settings.selected, Some(a));
