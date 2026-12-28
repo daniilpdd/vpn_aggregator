@@ -1,4 +1,6 @@
+mod clean;
 mod doctor;
+mod files;
 mod installer;
 #[path = "../../src/updates/manifest.rs"]
 mod manifest;
@@ -61,11 +63,16 @@ enum Task {
     },
     /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
     Check,
+    /// Очистить промежуточные файлы xtask и остатки тестов установщика
+    Clean(clean::Options),
     /// Подготовить выпуск, управлять ключом издателя и подписывать метаданные
     #[command(subcommand)]
     Release(release::Action),
     /// Скачать и проверить зависимости Windows
-    Deps,
+    Deps {
+        #[command(subcommand)]
+        action: Option<native::Action>,
+    },
     /// Собрать переносную версию
     Package {
         /// Каталог переносной сборки
@@ -98,12 +105,9 @@ fn execute(task: Task) -> Result<()> {
         Task::Test(group) => suites::run(group),
         Task::Version { action, dry_run } => version::run(action, dry_run),
         Task::Check => check(),
+        Task::Clean(options) => clean::run(options),
         Task::Release(action) => release::run(action),
-        Task::Deps => {
-            let stage = native::prepare(&native::sign_tool()?)?;
-            println!("Зависимости проверены: {}", stage.display());
-            Ok(())
-        }
+        Task::Deps { action } => native::deps(action),
         Task::Package { output_dir } => package(&output_dir, &native::sign_tool()?),
         Task::Installer {
             smoke_test,
