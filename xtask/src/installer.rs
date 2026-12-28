@@ -1,6 +1,5 @@
-use crate::{EXE, EXTRA, NATIVE, cargo, package, run, sha256};
+use crate::{EXE, EXTRA, NATIVE, package, release, run, sha256};
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::{
     fs::{self, File},
     path::{self, Path},
@@ -9,37 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn app_version(metadata: &Value) -> Result<&str> {
-    let version = metadata["packages"]
-        .as_array()
-        .and_then(|packages| packages.iter().find(|p| p["name"] == "vpn_aggregator"))
-        .and_then(|app| app["version"].as_str())
-        .context("Не найдена версия vpn_aggregator")?;
-    ensure!(
-        version.split('.').count() == 3
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
-        "Для выпуска нужна версия X.Y.Z, получена {version}"
-    );
-    Ok(version)
-}
-
 pub fn build(out: &Path, iscc: &Path, sign_tool: &Path, smoke: bool) -> Result<()> {
     ensure!(
         iscc.is_file(),
         "Установите Inno Setup 7 и укажите --iscc с путём к ISCC.exe"
     );
-    let result = cargo()
-        .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "Ошибка cargo metadata: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let metadata = serde_json::from_slice(&result.stdout)?;
-    let version = app_version(&metadata)?;
+    let version = release::app_version()?;
     let out = path::absolute(out)?;
     let base = format!("VPN-Aggregator-{version}-x64");
     let bundle = out.join(&base);
@@ -140,21 +114,6 @@ fn verify_install(app: &Path, bundle: &Path, installer: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn release_version_is_from_the_application() {
-        let mut metadata = json!({"packages": [
-            {"name": "xtask", "version": "0.1.0"},
-            {"name": "vpn_aggregator", "version": "2.3.4"}
-        ]});
-        assert_eq!(app_version(&metadata).unwrap(), "2.3.4");
-        for invalid in ["2.3", "2..4", "2.3.4-beta", "2.3.4+local"] {
-            metadata["packages"][1]["version"] = json!(invalid);
-            assert!(app_version(&metadata).is_err());
-        }
-        assert!(app_version(&json!({"packages": []})).is_err());
-    }
 
     #[test]
     fn installation_must_match_the_bundle_exactly() -> Result<()> {

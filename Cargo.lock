@@ -2994,13 +2994,17 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "clap",
  "flate2",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "ureq",
  "winreg",
+ "zeroize",
  "zip",
 ]
 
