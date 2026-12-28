@@ -16,7 +16,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const VERIFY_TEST: &str = "updates::tests::verify_packaged_update";
+const LOCAL_TEST: &str = "updates::tests::verify_packaged_update";
+const PUBLISHED_TEST: &str = "updates::tests::live_published_update";
 
 #[derive(clap::Subcommand)]
 pub enum Action {
@@ -34,6 +35,8 @@ pub enum Action {
     Sign,
     /// Проверить подписанный update.json и установщик в dist через код клиента
     Verify,
+    /// Скачать и проверить выпуск Latest на GitHub без запуска установщика
+    VerifyPublished,
 }
 
 fn key_path() -> Result<PathBuf> {
@@ -55,7 +58,8 @@ pub fn run(action: Action) -> Result<()> {
             Ok(())
         }
         Action::Sign => sign(&read_key(&key_path()?)?, Path::new(DIST)),
-        Action::Verify => verify(),
+        Action::Verify => verify(LOCAL_TEST, "в dist"),
+        Action::VerifyPublished => verify(PUBLISHED_TEST, "на GitHub (Latest)"),
     }
 }
 
@@ -77,7 +81,8 @@ fn prepare(iscc: PathBuf, mut execute: impl FnMut(Task) -> Result<()>) -> Result
     execute(Task::Release(Action::Verify))
 }
 
-fn verify() -> Result<()> {
+fn verify(test: &str, source: &str) -> Result<()> {
+    eprintln!("Проверка выпуска {source} через код клиента…");
     let result = cargo()
         .args([
             "test",
@@ -89,7 +94,7 @@ fn verify() -> Result<()> {
             "--",
             "--ignored",
             "--exact",
-            VERIFY_TEST,
+            test,
             "--format=pretty",
             "--color=never",
         ])
@@ -100,20 +105,20 @@ fn verify() -> Result<()> {
     print!("{report}");
     ensure!(
         result.status.success(),
-        "Ошибка проверки выпуска в dist ({})",
+        "Ошибка проверки выпуска {source} ({})",
         result.status
     );
-    confirm_verification(&report)?;
-    println!("Клиент подтвердил подпись, версию, размер и SHA-256 выпуска в dist.");
+    confirm_verification(test, &report)?;
+    println!("Клиент подтвердил подпись, версию, размер и SHA-256 выпуска {source}.");
     Ok(())
 }
 
-fn confirm_verification(report: &str) -> Result<()> {
+fn confirm_verification(test: &str, report: &str) -> Result<()> {
     // Cargo возвращает успех и при пустой выборке тестов.
-    let passed = format!("test {VERIFY_TEST} ... ok");
+    let passed = format!("test {test} ... ok");
     ensure!(
         report.lines().any(|line| line == passed),
-        "Нет подтверждения, что тест {VERIFY_TEST} пройден"
+        "Нет подтверждения, что тест {test} пройден"
     );
     Ok(())
 }
@@ -250,11 +255,18 @@ mod tests {
     }
 
     #[test]
-    fn verify_requires_a_passing_client_test() {
-        assert!(confirm_verification("running 0 tests\ntest result: ok. 0 passed").is_err());
-        assert!(confirm_verification("test updates::tests::live_published_update ... ok").is_err());
-        assert!(confirm_verification(&format!("test {VERIFY_TEST} ... ignored")).is_err());
-        assert!(confirm_verification(&format!("test {VERIFY_TEST} ... ok\r\n")).is_ok());
+    fn verify_requires_the_selected_client_test_to_pass() {
+        for (selected, other) in [(LOCAL_TEST, PUBLISHED_TEST), (PUBLISHED_TEST, LOCAL_TEST)] {
+            assert!(
+                confirm_verification(selected, "running 0 tests\ntest result: ok. 0 passed")
+                    .is_err()
+            );
+            assert!(confirm_verification(selected, &format!("test {other} ... ok")).is_err());
+            assert!(
+                confirm_verification(selected, &format!("test {selected} ... ignored")).is_err()
+            );
+            assert!(confirm_verification(selected, &format!("test {selected} ... ok\r\n")).is_ok());
+        }
     }
 
     #[test]

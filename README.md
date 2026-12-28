@@ -237,6 +237,6 @@ cargo test --release --lib live_peer -- --ignored --nocapture
 
 Для подготовки выпуска выполните `cargo xtask release prepare`. Команда последовательно запускает `check`, `installer --smoke-test`, `release sign` и `release verify`. Она останавливается при первой ошибке. Для подписи понадобится ключ издателя. Готовые файлы остаются в `dist` для ручной публикации.
 
-Чтобы повторно проверить подписанный `dist/update.json` и установщик через код клиента, выполните `cargo xtask release verify`. Проверка не требует закрытого ключа и не запускает установщик. Подробнее в [руководстве по публикации обновлений](https://github.com/daniilpdd/vpn_aggregator/blob/master/RELEASING.md).
+Чтобы повторно проверить подписанный `dist/update.json` и установщик через код клиента, выполните `cargo xtask release verify`. После публикации запустите `cargo xtask release verify-published`. Эта команда скачивает метаданные и установщик последнего стабильного выпуска с GitHub. Обе проверки работают без закрытого ключа и не запускают установщик. Подробнее в [руководстве по публикации обновлений](https://github.com/daniilpdd/vpn_aggregator/blob/master/RELEASING.md).
 
 </details>
