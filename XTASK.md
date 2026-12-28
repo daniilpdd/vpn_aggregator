@@ -1,6 +1,10 @@
 # Справочник cargo xtask
 
+`cargo xtask [-h/--help] <COMMAND>`
+
 Запускайте команды в PowerShell из корня VPN Aggregator. Псевдоним `xtask` задан в [конфигурации Cargo](.cargo/config.toml). Для разработки под Windows x64 нужны Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK.
+
+В строках синтаксиса квадратные скобки обозначают необязательную часть, угловые — место для значения, фигурные — допустимые варианты. Через `/` перечислены равнозначные имена параметра. Для запуска копируйте примеры из блоков PowerShell.
 
 | Задача | Команда |
 | --- | --- |
@@ -17,7 +21,9 @@
 
 ## doctor
 
-`cargo xtask doctor` показывает версии и пути инструментов. Проверяет Rust, Cargo, rustfmt, Clippy, целевую платформу x64, MSVC, Windows SDK, SignTool, Inno Setup 7, OpenSpec и Git. Отсутствие GitHub CLI даёт предупреждение. Он нужен только для записи в GitHub.
+`cargo xtask doctor [--iscc <ISCC>]`
+
+Команда показывает версии и пути инструментов. Проверяет Rust, Cargo, rustfmt, Clippy, целевую платформу x64, MSVC, Windows SDK, SignTool, Inno Setup 7, OpenSpec и Git. Отсутствие GitHub CLI даёт предупреждение. Он нужен только для записи в GitHub.
 
 ```powershell
 cargo xtask doctor
@@ -28,13 +34,19 @@ cargo xtask doctor --iscc 'C:\Инструменты\Inno Setup 7\ISCC.exe'
 
 ## check
 
+`cargo xtask check`
+
 Перед слиянием выполните одну команду. Для неё нужны OpenSpec CLI в `PATH`, rustfmt и Clippy.
 
 ```powershell
 cargo xtask check
 ```
 
-Проверка останавливается на первой ошибке. Чтобы повторить отдельный шаг, используйте соответствующую строку.
+Сначала команда сверяет этот справочник с публичными командами и параметрами `clap`. При расхождении она выводит лишние и недостающие записи и завершается с ошибкой. Для исправления обновите строки синтаксиса и пояснения рядом с ними.
+
+Строку синтаксиса оформляйте в обратных кавычках на отдельной строке или в первой ячейке таблицы. Для каждой команды нужна одна запись с полным путём и параметрами. Примеры в блоках кода и обычный текст в сверку не входят.
+
+После сверки выполняются следующие шаги до первой ошибки. Каждый из них можно повторить отдельно.
 
 ```powershell
 openspec validate --all --strict
@@ -47,6 +59,8 @@ cargo build --locked --release --package vpn_aggregator
 Упаковка и [дополнительные тесты](#test) запускаются отдельно.
 
 ## test
+
+`cargo xtask test <COMMAND>`
 
 | Команда | Что проверяет |
 | --- | --- |
@@ -70,6 +84,8 @@ cargo xtask test desktop
 
 ## deps
 
+`cargo xtask deps [COMMAND]`
+
 `cargo xtask deps` загружает недостающие файлы WireGuardNT и ProtonVPN Callout в `target/native`. Команда проверяет SHA-256, в том числе у кешированных файлов, сверяет INF и SYS с подписанным каталогом через SignTool и готовит комплект в `target/native/bundle`.
 
 ```powershell
@@ -77,9 +93,15 @@ cargo xtask deps
 cargo xtask deps verify
 ```
 
-`cargo xtask deps verify` проверяет уже загруженные файлы в `target/native` и комплект в `target/native/bundle`. Команда сверяет SHA-256, лицензии, состав ZIP с исходниками драйвера, подписи DLL, SYS и CAT, а также соответствие INF и SYS каталогу. Отсутствующий или изменённый файл приводит к ошибке. Проверка не скачивает и не заменяет зависимости.
+### Проверка локального комплекта
+
+`cargo xtask deps verify`
+
+Команда проверяет уже загруженные файлы в `target/native` и комплект в `target/native/bundle`. Она сверяет SHA-256, лицензии, состав ZIP с исходниками драйвера, подписи DLL, SYS и CAT, а также соответствие INF и SYS каталогу. Отсутствующий или изменённый файл приводит к ошибке. Проверка не скачивает и не заменяет зависимости.
 
 ### Обновление зависимостей
+
+`cargo xtask deps update [--wireguard <WIREGUARD>] [--wireguard-sha256 <WIREGUARD_SHA256>] [--proton/--proton-commit <PROTON>] [--dry-run] [--apply]`
 
 `cargo xtask deps update` заново загружает файлы по HTTPS во временный каталог, проверяет их и показывает изменения. Без параметров команда сверяет закреплённые версии. Для перехода на другую версию укажите один или оба компонента.
 
@@ -99,6 +121,8 @@ cargo xtask deps update --proton $commit --dry-run
 
 ## package
 
+`cargo xtask package [--output-dir <OUTPUT_DIR>]`
+
 `cargo xtask package` создаёт переносную сборку в `dist`. В неё входят приложение, WireGuardNT, драйвер ProtonVPN Callout, лицензии, README и `ProtonVPN.CalloutDriver-source.zip`. Для другого каталога укажите `--output-dir путь`.
 
 ```powershell
@@ -109,6 +133,8 @@ cargo xtask package --output-dir target\portable
 Команды `package` и `installer` сами готовят зависимости. Для обеих нужен компонент Windows SDK Signing Tools.
 
 ## installer
+
+`cargo xtask installer [--smoke-test] [--output-dir <OUTPUT_DIR>] [--iscc <ISCC>]`
 
 `cargo xtask installer` собирает переносную версию, проверяет подписи DLL, SYS и CAT, затем запускает [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads). По умолчанию в `dist` появятся каталог `VPN-Aggregator-X.Y.Z-x64`, установщик `VPN-Aggregator-X.Y.Z-x64-Setup.exe` и файл контрольной суммы `VPN-Aggregator-X.Y.Z-x64-Setup.exe.sha256`.
 
@@ -123,26 +149,30 @@ cargo xtask installer --iscc 'C:\Инструменты\Inno Setup 7\ISCC.exe' -
 
 ## version
 
-`cargo xtask version` показывает текущую версию приложения и предыдущий выпуск. В таблице каждая строка представляет отдельный пример для исходной версии `0.6.0`.
+`cargo xtask version [--dry-run] [COMMAND]`
 
-| Команда | Результат |
+Без подкоманды `cargo xtask version` показывает текущую версию приложения и предыдущий выпуск.
+
+| Команда | Действие |
 | --- | --- |
-| `cargo xtask version bump patch` | `0.6.1` |
-| `cargo xtask version bump minor` | `0.7.0` |
-| `cargo xtask version bump major` | `1.0.0` |
-| `cargo xtask version set 0.8.0` | `0.8.0`. Допустима только более высокая версия `X.Y.Z` без ведущих нулей. |
+| `cargo xtask version bump <PART> {major, minor, patch} [--dry-run]` | Повышает выбранную часть версии и обнуляет младшие части. Для `0.6.0` вариант `patch` даст `0.6.1`, `minor` — `0.7.0`, `major` — `1.0.0`. |
+| `cargo xtask version set <VERSION> [--dry-run]` | Задаёт более высокую версию `X.Y.Z` без ведущих нулей. |
 
 Сначала посмотрите план. Для записи выберите **одну** команду и уберите `--dry-run`.
 
 ```powershell
 cargo xtask version
+cargo xtask version bump patch --dry-run
 cargo xtask version bump minor --dry-run
+cargo xtask version bump major --dry-run
 cargo xtask version set 0.8.0 --dry-run
 ```
 
 `bump` и `set` обновляют версию `vpn_aggregator` в `Cargo.toml` и `Cargo.lock`, записывают прежнюю версию в `PREVIOUS_RELEASE` в `src/updates.rs` и добавляют раздел в начало [CHANGELOG.md](CHANGELOG.md). Повышайте версию один раз от последнего стабильного выпуска. Заполните новый раздел перед подготовкой выпуска.
 
 ## release
+
+`cargo xtask release <COMMAND>`
 
 ### Ключ издателя
 
@@ -158,8 +188,8 @@ cargo xtask version set 0.8.0 --dry-run
 | Команда | Действие |
 | --- | --- |
 | `cargo xtask release notes` | Выводит текст первого раздела CHANGELOG.md. Заголовок должен соответствовать текущей версии, описание должно быть заполнено. |
-| `cargo xtask release preflight` | Запускает `doctor`, проверяет порядок версий, описание, отсутствие локального тега `vX.Y.Z` и отпечаток ключа. Предупреждает о незакоммиченных изменениях. |
-| `cargo xtask release prepare` | Последовательно выполняет `check`, `installer --smoke-test`, `release sign` и `release verify`. Останавливается при первой ошибке. Готовые файлы остаются в `dist`. |
+| `cargo xtask release preflight [--iscc <ISCC>]` | Запускает `doctor`, проверяет порядок версий, описание, отсутствие локального тега `vX.Y.Z` и отпечаток ключа. Предупреждает о незакоммиченных изменениях. |
+| `cargo xtask release prepare [--iscc <ISCC>]` | Последовательно выполняет `check`, `installer --smoke-test`, `release sign` и `release verify`. Останавливается при первой ошибке. Готовые файлы остаются в `dist`. |
 | `cargo xtask release sign` | Сверяет установщик с `.exe.sha256` и записывает подписанные метаданные в `dist/update.json`. Требует ключ издателя. |
 | `cargo xtask release verify` | Через код клиента проверяет подпись метаданных, версию, размер и SHA-256 установщика в `dist`. |
 
@@ -176,8 +206,8 @@ cargo xtask release prepare
 | Команда | Действие |
 | --- | --- |
 | `cargo xtask release status` | Сравнивает локальную версию с тегом Latest через публичный API GitHub. Установщик не скачивает. |
-| `cargo xtask release draft` | Проверяет локальный выпуск, создаёт черновик для существующего тега и загружает установщик, `update.json` и при наличии `.exe.sha256`. Берёт описание из CHANGELOG.md. |
-| `cargo xtask release publish` | Сверяет локальный выпуск и вложения единственного черновика по именам, состоянию загрузки, размерам и SHA-256. Проверяет наличие тега и публикует выпуск как Latest, если он новее текущего Latest. |
+| `cargo xtask release draft [--dry-run]` | Проверяет локальный выпуск, создаёт черновик для существующего тега и загружает установщик, `update.json` и при наличии `.exe.sha256`. Берёт описание из CHANGELOG.md. |
+| `cargo xtask release publish [--dry-run]` | Сверяет локальный выпуск и вложения единственного черновика по именам, состоянию загрузки, размерам и SHA-256. Проверяет наличие тега и публикует выпуск как Latest, если он новее текущего Latest. |
 | `cargo xtask release verify-published` | Скачивает метаданные Latest и установщик соответствующего тега. Через код клиента проверяет подпись, совпадение версии с локальной, размер и SHA-256. |
 
 Обе проверки `verify` и `verify-published` обходятся без закрытого ключа и не запускают установщик.
@@ -198,6 +228,8 @@ cargo xtask release publish --dry-run
 
 ## clean
 
+`cargo xtask clean [--dry-run] [--native/--cache] [--dist] [--all]`
+
 Сначала посмотрите план командой `cargo xtask clean --dry-run`. Команда `cargo xtask clean` без флага предпросмотра удаляет файлы комплекта из `target/native/bundle`, копии нативных компонентов в `target/release` и `target/release/deps`, а также оставшиеся тестовые установщики `target/setup-test-*/test.exe`.
 
 | Дополнительный флаг | Что ещё удаляется |
@@ -217,7 +249,9 @@ cargo xtask clean --all --dry-run
 
 ## help
 
-`cargo xtask help` показывает список команд. Для справки по конкретной команде укажите её после `help` или добавьте в конец `--help` либо `-h`.
+`cargo xtask help`
+
+Команда показывает список команд. Для справки по конкретной команде укажите её после `help` или добавьте в конец `--help` либо `-h`.
 
 ```powershell
 cargo xtask --help

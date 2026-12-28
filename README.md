@@ -190,6 +190,8 @@ cargo xtask doctor
 cargo xtask check
 ```
 
+`cargo xtask check` сначала сверяет команды и параметры со [справочником](XTASK.md#check). При расхождении обновите указанные строки синтаксиса и описания в `XTASK.md`, затем повторите проверку.
+
 Команда `cargo xtask package` создаёт переносную сборку в `dist`. Для упаковки нужен Windows SDK Signing Tools. Для сборки установщика командой `cargo xtask installer --smoke-test` дополнительно нужен [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads).
 
 Дополнительные проверки запускаются отдельно. Используйте `cargo xtask test native` для WireGuardNT и `cargo xtask test network` для внешних источников. Все пять групп запускаются командой `cargo xtask test all`. Для неё нужны рабочий стол Windows и доступ в интернет.
