@@ -1,4 +1,6 @@
-use crate::profiles::Profiles;
+//! Чтение, миграция и сохранение пользовательских настроек.
+
+use super::profiles::Profiles;
 use anyhow::{Context, Result};
 use std::{
     fs::{self, File},
@@ -50,7 +52,7 @@ fn read_previous(file: &Path) -> Result<Profiles> {
     struct LegacyCatalog {
         active: usize,
         items: Vec<LegacyProfile>,
-        catalog: Vec<crate::profiles::Shared>,
+        catalog: Vec<super::profiles::Shared>,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -337,7 +339,7 @@ fn migrate_old_and_reopen_current() {
     let list = p.catalog[0].id;
     assert!(p.get(first).unwrap().enabled.contains(&list));
     let copy = p.create("Work", Some(first)).unwrap();
-    p.bind(copy, crate::profiles::Resource::Source(list), false)
+    p.bind(copy, super::profiles::Resource::Source(list), false)
         .unwrap();
     p.select(copy).unwrap();
     write(&path, &p).unwrap();

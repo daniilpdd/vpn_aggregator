@@ -1,3 +1,5 @@
+//! Проверка комплекта ProtonVPN Callout, установка и запуск службы.
+
 use super::{
     pins::{CAT, INF, SYS},
     verified, verify_hash, win_bool,
@@ -20,7 +22,7 @@ use windows_sys::Win32::{
     System::{Services::*, SystemInformation::GetSystemDirectoryW},
 };
 
-pub(super) fn package() -> Result<PathBuf> {
+pub(in crate::engine) fn package() -> Result<PathBuf> {
     verified("wfp/ProtonVPN.CalloutDriver.sys", SYS)?;
     verified("wfp/ProtonVPN.CalloutDriver.cat", CAT)?;
     verified("wfp/ProtonVPN.CalloutDriver.inf", INF)
@@ -77,7 +79,7 @@ fn install_error(code: u32) -> anyhow::Error {
     anyhow::anyhow!("Ошибка установки WFP (0x{code:08X}). {hint}")
 }
 
-// Only on explicit request from Setup or the UI. Never install on connect.
+/// Устанавливает драйвер по явной команде пользователя из мастера или окна приложения.
 pub fn install() -> Result<String> {
     if existing(SERVICE_QUERY_STATUS)?.is_some() {
         return Ok("Драйвер WFP уже установлен.".into());
@@ -104,11 +106,11 @@ fn required_service() -> Result<Service> {
     )
 }
 
-pub(super) fn check_installed() -> Result<()> {
+pub(in crate::engine) fn check_installed() -> Result<()> {
     required_service().map(drop)
 }
 
-pub(super) fn start() -> Result<()> {
+pub(in crate::engine) fn start() -> Result<()> {
     let service = required_service()?;
     // This demand-start kernel service may be shared. Never stop or remove it.
     if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {

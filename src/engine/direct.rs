@@ -33,7 +33,7 @@ fn source(route: &MIB_IPFORWARD_ROW2, gateway: IpAddr) -> Option<(u32, IpAddr)> 
         ..Default::default()
     };
     let mut iface = MIB_IPINTERFACE_ROW {
-        Family: super::nt::family(gateway),
+        Family: super::interface::family(gateway),
         InterfaceLuid: route.InterfaceLuid,
         ..Default::default()
     };

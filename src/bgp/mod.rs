@@ -1,3 +1,5 @@
+//! Получение списков сетей из BGP, Re:filter и RIPEstat.
+
 pub mod peer;
 use crate::routes::{self, List, compact};
 use anyhow::{Context, Result, ensure};

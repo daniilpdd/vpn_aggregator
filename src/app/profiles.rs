@@ -1,3 +1,5 @@
+//! Профили, общий каталог и привязки правил по идентификаторам.
+
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};

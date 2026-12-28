@@ -1,3 +1,5 @@
+//! Настройка DNS временного интерфейса WireGuard.
+
 use super::win_code;
 use anyhow::{Context, Result};
 use std::net::IpAddr;

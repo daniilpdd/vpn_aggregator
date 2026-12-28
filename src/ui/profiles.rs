@@ -1,4 +1,8 @@
+//! Редактор профиля и выбор правил.
+
 use super::*;
+use std::net::IpAddr;
+use vpn_aggregator::{config::Config, routes::Mode};
 
 pub(super) fn config_title(id: u64, config: &Config) -> String {
     let name = filename(config.name());
@@ -8,7 +12,7 @@ pub(super) fn config_title(id: u64, config: &Config) -> String {
         format!("{name}  ·  №{id}")
     }
 }
-fn picker(ui: &mut Ui, settings: &Profiles, id: u64, salt: &str) -> u64 {
+pub(super) fn picker(ui: &mut Ui, settings: &Profiles, id: u64, salt: &str) -> u64 {
     let mut selected = id;
     ComboBox::from_id_salt(salt)
         .selected_text(&settings.get(id).unwrap().name)
@@ -28,56 +32,6 @@ fn picker(ui: &mut Ui, settings: &Profiles, id: u64, salt: &str) -> u64 {
 }
 
 impl App {
-    pub(super) fn dashboard(&mut self, ui: &mut Ui) {
-        let Some(p) = self.settings.selected() else {
-            if !self.load_failed && self.task.is_none() && primary(ui, "Создать профиль")
-            {
-                self.switch(Page::Profiles, ui.ctx());
-            }
-            return;
-        };
-        let id = p.id;
-        let ready = p.config.is_some();
-        card(ui, |ui| {
-            title(ui, "Профиль");
-            ui.add_space(6.);
-            ui.horizontal_wrapped(|ui| {
-                let chosen = picker(ui, &self.settings, id, "connect-profile");
-                if chosen != id {
-                    self.select_profile(ui.ctx(), chosen);
-                    return;
-                }
-                if self.session.is_some() {
-                    if primary(ui, "Отключить")
-                        && let Some(s) = self.session.take()
-                    {
-                        self.lifecycle(ui.ctx(), "Отключение WireGuardNT", move || {
-                            s.tunnel.disconnect()?;
-                            Ok(Event::Message("Туннель остановлен.".into()))
-                        });
-                    }
-                } else if ui
-                    .add_enabled_ui(ready, |ui| primary(ui, "Подключить"))
-                    .inner
-                {
-                    self.run(ui.ctx(), id, true);
-                }
-            });
-            if !ready {
-                label(ui, "Выберите конфигурацию WireGuard на вкладке «Профили».");
-            }
-        });
-        ui.add_space(6.);
-        card(ui, |ui| {
-            title(ui, "Текущая сессия");
-            ui.add_space(6.);
-            traffic(ui, self.session.as_ref().and_then(|s| s.tunnel.stats()));
-            if let Some(text) = self.session.as_ref().and_then(|s| s.tunnel.warning) {
-                ui.colored_label(RED, text);
-            }
-        });
-    }
-
     pub(super) fn profiles(&mut self, ui: &mut Ui) {
         self.profile_editor(ui, self.session.is_none());
     }

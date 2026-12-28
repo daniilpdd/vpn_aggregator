@@ -235,7 +235,7 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     if msg as usize == id {
         if w == 0 && l == 0 && !exiting() {
-            crate::tray::show(hwnd);
+            super::tray::show(hwnd);
             #[cfg(test)]
             ACTIVATED.set(true);
         }

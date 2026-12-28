@@ -1,17 +1,19 @@
+//! Загрузка WireGuardNT, управление адаптером и чтение статистики.
+
+use super::put_ip;
 use super::{pins::DLL_HASH, verified, win_bool};
-use crate::{stats::Stats, windows, wireguard::WireGuard};
+use crate::engine::interface::family;
+use crate::{config::wireguard::WireGuard, stats::Stats, windows};
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     ptr, thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
     Win32::{
-        Foundation::HANDLE,
-        NetworkManagement::Ndis::NET_LUID_LH,
-        Networking::WinSock::{AF_INET, AF_INET6},
+        Foundation::HANDLE, NetworkManagement::Ndis::NET_LUID_LH,
         System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
     },
     core::GUID,
@@ -58,19 +60,8 @@ const _: () = {
     );
     assert!(size_of::<AllowedIp>() == 24 && offset_of!(AllowedIp, flags) == 20);
 };
-
-pub(super) fn family(ip: IpAddr) -> u16 {
-    if ip.is_ipv4() { AF_INET } else { AF_INET6 }
-}
-
-pub(super) fn put_ip(dst: &mut [u8], ip: IpAddr) {
-    match ip {
-        IpAddr::V4(a) => dst[..4].copy_from_slice(&a.octets()),
-        IpAddr::V6(a) => dst[..16].copy_from_slice(&a.octets()),
-    }
-}
-
 struct Buffer(Zeroizing<Vec<u64>>);
+
 impl Buffer {
     fn new(count: usize) -> Result<Self> {
         let len = size_of::<Interface>() + size_of::<Peer>() + count * size_of::<AllowedIp>();
@@ -174,14 +165,14 @@ impl Api {
     }
 }
 
-pub(super) fn check(wg: &WireGuard) -> Result<()> {
+pub(in crate::engine) fn check(wg: &WireGuard) -> Result<()> {
     Api::load()?;
     // No DNS, adapter creation, driver installation or network access.
     Buffer::new(wg.peer.allowed_ips.len())?;
     Ok(())
 }
 
-pub(super) struct Adapter {
+pub(in crate::engine) struct Adapter {
     // Drop in declaration order. The DLL must stay loaded through CloseAdapter.
     handle: AdapterHandle,
     api: Api,
@@ -196,7 +187,7 @@ struct AdapterHandle {
 }
 
 #[cfg(test)]
-pub(super) fn mock_handle(set_state: SetState, close: Close) -> impl Drop {
+pub(in crate::engine) fn mock_handle(set_state: SetState, close: Close) -> impl Drop {
     AdapterHandle {
         raw: ptr::null_mut(),
         set_state,
@@ -347,7 +338,8 @@ impl Drop for AdapterHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wireguard::{SAMPLE, parse};
+    use crate::config::wireguard::{SAMPLE, parse};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     #[test]
     fn retries_down_and_closes_once_even_if_driver_never_confirms() {
