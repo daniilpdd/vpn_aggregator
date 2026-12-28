@@ -1,3 +1,4 @@
+mod doctor;
 mod installer;
 #[path = "../../src/updates/manifest.rs"]
 mod manifest;
@@ -5,6 +6,8 @@ mod native;
 #[path = "../../src/engine/pins.rs"]
 mod pins;
 mod release;
+mod suites;
+mod version;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -39,6 +42,23 @@ const EXTRA: [&str; 4] = [
     about = "Сборка VPN Aggregator для Windows x64"
 )]
 enum Task {
+    /// Проверить инструменты разработки и упаковки Windows
+    Doctor {
+        /// Путь к компилятору Inno Setup 7
+        #[arg(long, default_value = DEFAULT_ISCC)]
+        iscc: PathBuf,
+    },
+    /// Запустить дополнительные проверки по группам
+    #[command(subcommand)]
+    Test(suites::Group),
+    /// Показать текущую и предыдущую версии или подготовить следующий выпуск
+    Version {
+        #[command(subcommand)]
+        action: Option<version::Action>,
+        /// Показать план без записи файлов
+        #[arg(long, global = true)]
+        dry_run: bool,
+    },
     /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
     Check,
     /// Подготовить выпуск, управлять ключом издателя и подписывать метаданные
@@ -74,6 +94,9 @@ fn main() -> Result<()> {
 
 fn execute(task: Task) -> Result<()> {
     match task {
+        Task::Doctor { iscc } => doctor::run(&iscc),
+        Task::Test(group) => suites::run(group),
+        Task::Version { action, dry_run } => version::run(action, dry_run),
         Task::Check => check(),
         Task::Release(action) => release::run(action),
         Task::Deps => {
@@ -104,8 +127,29 @@ fn sha256(mut file: impl io::Read) -> Result<String> {
     Ok(format!("{:X}", hash.finalize()))
 }
 
+fn gh() -> Command {
+    let mut cmd = Command::new(env::var_os("XTASK_GH").unwrap_or_else(|| "gh".into()));
+    cmd.env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    cmd
+}
+
 fn cargo() -> Command {
     Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let result = cmd
+        .output()
+        .with_context(|| format!("Не удалось запустить {cmd:?}"))?;
+    ensure!(
+        result.status.success(),
+        "Ошибка {cmd:?} ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(String::from_utf8(result.stdout)?.trim().to_owned())
 }
 
 fn check() -> Result<()> {
@@ -179,15 +223,19 @@ fn package(out: &Path, sign_tool: &Path) -> Result<()> {
         Path::new("target").join(TARGET).join("release").join(EXE),
         out.join(EXE),
     )?;
-    for dest in [out, Path::new("target/release")] {
-        fs::create_dir_all(dest.join("wfp"))?;
-        for file in NATIVE {
-            fs::copy(stage.join(file), dest.join(file))?;
-        }
-    }
+    copy_runtime(&stage, out)?;
+    copy_runtime(&stage, Path::new("target/release"))?;
     for file in EXTRA {
         fs::copy(stage.join(file), out.join(file))?;
     }
     println!("Готово: {}", out.join(EXE).display());
+    Ok(())
+}
+
+fn copy_runtime(stage: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest.join("wfp"))?;
+    for file in NATIVE {
+        fs::copy(stage.join(file), dest.join(file))?;
+    }
     Ok(())
 }
