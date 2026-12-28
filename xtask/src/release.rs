@@ -1,4 +1,5 @@
 //! Только утилита выпуска работает с закрытым ключом издателя.
+mod github;
 use crate::{
     DEFAULT_ISCC, DIST, Task, cargo,
     manifest::{self, KEY_FINGERPRINT, Manifest},
@@ -12,7 +13,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 use zeroize::Zeroizing;
 
@@ -21,6 +21,27 @@ const PUBLISHED_TEST: &str = "updates::tests::live_published_update";
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Проверить инструменты, версию, описание, тег и ключ до начала сборки
+    Preflight {
+        #[arg(long, default_value = DEFAULT_ISCC)]
+        iscc: PathBuf,
+    },
+    /// Вывести описание текущего выпуска из CHANGELOG.md
+    Notes,
+    /// Сравнить текущую версию с Latest на GitHub
+    Status,
+    /// Создать черновик GitHub Release для существующего тега и загрузить вложения
+    Draft {
+        /// Проверить локальный комплект без обращения к GitHub
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Проверить вложения черновика и опубликовать его как Latest
+    Publish {
+        /// Проверить локальный комплект без обращения к GitHub
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Выполнить проверки, собрать и протестировать установщик, подписать и проверить выпуск
     Prepare {
         /// Путь к компилятору Inno Setup 7
@@ -47,6 +68,14 @@ fn key_path() -> Result<PathBuf> {
 
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::Preflight { iscc } => preflight(&iscc),
+        Action::Notes => {
+            println!("{}", crate::version::notes(&app_version()?)?);
+            Ok(())
+        }
+        Action::Status => github::status(),
+        Action::Draft { dry_run } => github::release(github::Operation::Draft, dry_run),
+        Action::Publish { dry_run } => github::release(github::Operation::Publish, dry_run),
         Action::Prepare { iscc } => prepare(iscc, crate::execute),
         Action::Init => {
             let path = key_path()?;
@@ -61,6 +90,30 @@ pub fn run(action: Action) -> Result<()> {
         Action::Verify => verify(LOCAL_TEST, "в dist"),
         Action::VerifyPublished => verify(PUBLISHED_TEST, "на GitHub (Latest)"),
     }
+}
+
+fn preflight(iscc: &Path) -> Result<()> {
+    use std::process::Command;
+    crate::doctor::run(iscc)?;
+    let current = app_version()?;
+    let previous = crate::version::previous()?;
+    ensure!(
+        manifest::version(&previous)? < manifest::version(&current)?,
+        "Версия {current} должна быть выше {previous}"
+    );
+    crate::version::notes(&current)?;
+    let tag = format!("v{current}");
+    let tags = crate::output(Command::new("git").args(["tag", "--list", &tag]))?;
+    ensure!(
+        tags.is_empty(),
+        "Локальный тег {tag} уже существует. Подготовьте новую версию через cargo xtask version bump."
+    );
+    if !crate::output(Command::new("git").args(["status", "--porcelain"]))?.is_empty() {
+        eprintln!("В рабочем каталоге есть незакоммиченные изменения.");
+    }
+    check_key(&read_key(&key_path()?)?)?;
+    println!("Всё готово для сборки {tag}. Предыдущий выпуск {previous}.");
+    Ok(())
 }
 
 fn prepare(iscc: PathBuf, mut execute: impl FnMut(Task) -> Result<()>) -> Result<()> {
@@ -83,43 +136,9 @@ fn prepare(iscc: PathBuf, mut execute: impl FnMut(Task) -> Result<()>) -> Result
 
 fn verify(test: &str, source: &str) -> Result<()> {
     eprintln!("Проверка выпуска {source} через код клиента…");
-    let result = cargo()
-        .args([
-            "test",
-            "--release",
-            "--locked",
-            "--package",
-            "vpn_aggregator",
-            "--lib",
-            "--",
-            "--ignored",
-            "--exact",
-            test,
-            "--format=pretty",
-            "--color=never",
-        ])
-        .stderr(Stdio::inherit())
-        .output()
-        .context("Не удалось запустить проверку выпуска через Cargo")?;
-    let report = String::from_utf8_lossy(&result.stdout);
-    print!("{report}");
-    ensure!(
-        result.status.success(),
-        "Ошибка проверки выпуска {source} ({})",
-        result.status
-    );
-    confirm_verification(test, &report)?;
+    crate::suites::ignored(crate::suites::Target::Lib, &[test])
+        .with_context(|| format!("Ошибка проверки выпуска {source}"))?;
     println!("Клиент подтвердил подпись, версию, размер и SHA-256 выпуска {source}.");
-    Ok(())
-}
-
-fn confirm_verification(test: &str, report: &str) -> Result<()> {
-    // Cargo возвращает успех и при пустой выборке тестов.
-    let passed = format!("test {test} ... ok");
-    ensure!(
-        report.lines().any(|line| line == passed),
-        "Нет подтверждения, что тест {test} пройден"
-    );
     Ok(())
 }
 
@@ -168,11 +187,16 @@ fn read_key(path: &Path) -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| anyhow::anyhow!("Неверный формат ключа выпуска"))
 }
 
-fn sign(key: &Ed25519KeyPair, dist: &Path) -> Result<()> {
+fn check_key(key: &Ed25519KeyPair) -> Result<()> {
     ensure!(
         fingerprint(key) == KEY_FINGERPRINT,
         "Ключ не соответствует закреплённому отпечатку"
     );
+    Ok(())
+}
+
+fn sign(key: &Ed25519KeyPair, dist: &Path) -> Result<()> {
+    check_key(key)?;
     let manifest = signed_manifest(key, dist, &app_version()?)?;
     write_manifest(dist, &manifest)?;
     println!(
@@ -256,16 +280,27 @@ mod tests {
 
     #[test]
     fn verify_requires_the_selected_client_test_to_pass() {
+        use crate::suites::confirm_verification;
         for (selected, other) in [(LOCAL_TEST, PUBLISHED_TEST), (PUBLISHED_TEST, LOCAL_TEST)] {
             assert!(
                 confirm_verification(selected, "running 0 tests\ntest result: ok. 0 passed")
                     .is_err()
             );
-            assert!(confirm_verification(selected, &format!("test {other} ... ok")).is_err());
+            assert!(
+                confirm_verification(selected, &format!("\nsuccesses:\n    {other}\n")).is_err()
+            );
             assert!(
                 confirm_verification(selected, &format!("test {selected} ... ignored")).is_err()
             );
-            assert!(confirm_verification(selected, &format!("test {selected} ... ok\r\n")).is_ok());
+            assert!(
+                confirm_verification(
+                    selected,
+                    &format!(
+                        "test {selected} ... \r\nchild\r\nok\r\nsuccesses:\r\n    {selected}\r\n"
+                    )
+                )
+                .is_ok()
+            );
         }
     }
 

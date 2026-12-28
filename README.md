@@ -183,6 +183,8 @@ BGP здесь нужен для разовой загрузки списка. �
 
 Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK. Запускайте команды из корня проекта.
 
+`cargo xtask doctor` проверяет Rust, Cargo, rustfmt, Clippy, целевую платформу, MSVC, Windows SDK, SignTool, Inno Setup 7, OpenSpec и Git. Для другого пути к компилятору передайте `--iscc 'C:\путь\к\ISCC.exe'`. GitHub CLI нужен для создания и публикации черновика. Его отсутствие не мешает локальной сборке.
+
 Перед слиянием выполните `cargo xtask check`. Понадобятся OpenSpec CLI в `PATH`, rustfmt и Clippy. Команда выводит каждый шаг и останавливается при первой ошибке с ненулевым кодом. Эти же проверки можно запустить по отдельности.
 
 ```powershell
@@ -207,25 +209,17 @@ cargo xtask installer --iscc 'C:\путь\к\ISCC.exe' --smoke-test --output-dir
 
 Флаг `--smoke-test` добавляет тестовую установку в отдельный каталог внутри `target` до сборки итогового установщика. Проверяются состав, контрольные суммы и удаление файлов без регистрации в Windows, запуска приложения и установки драйвера.
 
-После сборки доступны дополнительные проверки. Тест `live_dependencies` загружает файлы WireGuardNT и ProtonVPN в пустой временный кеш, проверяет их через SHA-256 и SignTool и сверяет каждый файл в ZIP с исходниками драйвера.
+Дополнительные тесты запускаются отдельно от `cargo xtask check`. Команда `cargo xtask test all` запускает пять групп по порядку и останавливается при первой ошибке. Нужны рабочий стол Windows и доступ в интернет.
 
-```powershell
-cargo test --release --lib check_binary -- --ignored
-cargo test --locked -p xtask live_dependencies -- --ignored
-Copy-Item -LiteralPath target/release/wireguard.dll -Destination target/release/deps/wireguard.dll
-cargo test --release --bin vpn_aggregator cancel_profile_review -- --ignored
-cargo test --lib local_gateway_lookup -- --ignored
-cargo test --bin vpn_aggregator desktop_tray_and_close -- --ignored
-cargo test --bin vpn_aggregator desktop_window_without_tray -- --ignored
-cargo test --release --lib million_ips -- --ignored --nocapture
-cargo test --release --lib live_ripe -- --ignored --nocapture
-cargo test --release --lib live_refilter -- --ignored --nocapture
-cargo test --release --lib live_peer -- --ignored --nocapture
-```
+| Команда | Что проверяет |
+| --- | --- |
+| `cargo xtask test native` | Готовит проверенные зависимости в `target/release` и `target/release/deps`. Проверяет комплект и импорт вымышленного профиля (`check_binary`), затем отмену подключения в обоих режимах (`cancel_profile_review`). |
+| `cargo xtask test desktop` | Проверяет один экземпляр, возврат окна, переключение профилей, выход из трея и окна, восстановление свёрнутого окна без значка. Использует временные каталоги и вымышленные профили. |
+| `cargo xtask test performance` | Измеряет время обработки миллиона IP-адресов в режиме Release. |
+| `cargo xtask test deps` | Загружает зависимости в пустой временный кеш, проверяет SHA-256 и подписи через SignTool, сверяет ZIP с исходниками драйвера. |
+| `cargo xtask test network` | Читает локальный шлюз, запрашивает RIPEstat, Re:filter и метаданные GitHub. Для прямого BGP нужен TCP-порт 179. Ошибка прямого подключения считается сбоем даже при успешной загрузке по HTTPS. |
 
-`check_binary` проверяет компоненты и импорт тестового профиля без создания адаптера. `cancel_profile_review` проверяет отмену подтверждения в обоих режимах без запуска VPN. Тест окна загружает библиотеку рядом со своим исполняемым файлом в `target/release/deps`, поэтому перед ним скопируйте туда проверенную DLL из комплекта. Для `desktop_tray_and_close` нужен рабочий стол Windows. `million_ips` проверяет обработку большого списка. Тесты `live_*` обращаются в сеть, для `live_peer` нужен доступ к TCP-порту 179.
-
-На рабочем столе Windows `desktop_tray_and_close` запускает несколько процессов с временными каталогами и вымышленными профилями. Он проверяет один экземпляр, возврат того же окна, переключение профилей, выход через трей и кнопку «Отключить и выйти» в окне. `desktop_window_without_tray` проверяет восстановление свёрнутого окна без значка. Оба теста работают без подключения VPN.
+Эти группы не создают VPN-адаптер, не устанавливают драйверы и не меняют сетевые настройки.
 
 Для проверки прав выполните `cargo test --bin vpn_aggregator --no-run`. Создайте временный ярлык на указанный в выводе тестовый файл из `target/debug/deps` с аргументами `--ignored --exact workflow_tests::desktop_shortcut`. Запустите ярлык от имени администратора и в течение минуты откройте его обычным способом под той же учётной записью. Повторите в обратном порядке. Тест использует профили в памяти и проверяет, что после возврата в редактор «Работа» сохранились черновик и выбор «Дом». Оба процесса должны завершиться с кодом 0.
 
@@ -235,7 +229,7 @@ cargo test --release --lib live_peer -- --ignored --nocapture
 
 Тест `local_gateway_lookup` только читает таблицу маршрутов и требует доступного шлюза. На отдельном стенде с VPN повторите три сценария из таблицы в обоих режимах, сначала с текстовым списком, затем со снимком BGP. Проверьте соседние IP на границе исключений, недоступное семейство адресов, повторное подключение после смены сети и возврат к выборочному профилю из трея.
 
-Для подготовки выпуска выполните `cargo xtask release prepare`. Команда последовательно запускает `check`, `installer --smoke-test`, `release sign` и `release verify`. Она останавливается при первой ошибке. Для подписи понадобится ключ издателя. Готовые файлы остаются в `dist` для ручной публикации.
+Для подготовки выпуска проверьте версию через `cargo xtask version` и готовность сборки через `cargo xtask release preflight`. Команда `cargo xtask release prepare` последовательно запускает `check`, `installer --smoke-test`, `release sign` и `release verify`. Для подписи понадобится ключ издателя. Готовые файлы остаются в `dist`. Создание черновика (`release draft`) и публикация (`release publish`) выполняются отдельными командами.
 
 Чтобы повторно проверить подписанный `dist/update.json` и установщик через код клиента, выполните `cargo xtask release verify`. После публикации запустите `cargo xtask release verify-published`. Эта команда скачивает метаданные и установщик последнего стабильного выпуска с GitHub. Обе проверки работают без закрытого ключа и не запускают установщик. Подробнее в [руководстве по публикации обновлений](https://github.com/daniilpdd/vpn_aggregator/blob/master/RELEASING.md).
 
