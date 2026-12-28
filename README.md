@@ -179,76 +179,22 @@ BGP здесь нужен для разовой загрузки списка. �
 <details>
 <summary>Сборка из исходников и проверки</summary>
 
+[Справочник cargo xtask](XTASK.md) содержит полный список команд, параметры и примеры для PowerShell. Если вы открыли README из готовой сборки, воспользуйтесь [справочником на GitHub](https://github.com/daniilpdd/vpn_aggregator/blob/master/XTASK.md).
+
 Требования к текущему поведению и порядок работы над изменениями описаны в [руководстве по OpenSpec](openspec/README.md).
 
-Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK. Запускайте команды из корня проекта.
-
-`cargo xtask doctor` проверяет Rust, Cargo, rustfmt, Clippy, целевую платформу, MSVC, Windows SDK, SignTool, Inno Setup 7, OpenSpec и Git. Для другого пути к компилятору передайте `--iscc 'C:\путь\к\ISCC.exe'`. GitHub CLI нужен для создания и публикации черновика. Его отсутствие не мешает локальной сборке.
-
-Перед слиянием выполните `cargo xtask check`. Понадобятся OpenSpec CLI в `PATH`, rustfmt и Clippy. Команда выводит каждый шаг и останавливается при первой ошибке с ненулевым кодом. Эти же проверки можно запустить по отдельности.
+Для разработки нужны Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK. Проверьте окружение из корня проекта и выполните обязательные проверки перед слиянием.
 
 ```powershell
-openspec validate --all --strict
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-cargo build --locked --release --package vpn_aggregator
+cargo xtask doctor
+cargo xtask check
 ```
 
-Упаковка и дополнительные тесты с флагом `--ignored` запускаются отдельно. Для упаковки нужен компонент Windows SDK Signing Tools.
+Команда `cargo xtask package` создаёт переносную сборку в `dist`. Для упаковки нужен Windows SDK Signing Tools. Для сборки установщика командой `cargo xtask installer --smoke-test` дополнительно нужен [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads).
 
-`cargo xtask package` создаёт переносную сборку в `dist`. В неё входят приложение, WireGuardNT, драйвер ProtonVPN Callout, лицензии, README и `ProtonVPN.CalloutDriver-source.zip`. Для другого каталога укажите `--output-dir путь`.
+Дополнительные проверки запускаются отдельно. Используйте `cargo xtask test native` для WireGuardNT и `cargo xtask test network` для внешних источников. Все пять групп запускаются командой `cargo xtask test all`. Для неё нужны рабочий стол Windows и доступ в интернет.
 
-Обе сборки автоматически загружают недостающие зависимости в `target/native`, проверяют SHA-256 всех файлов, включая кешированные, и сверяют INF и SYS с подписанным каталогом через SignTool. Для отдельной подготовки выполните `cargo xtask deps`.
-
-Для установщика нужен [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads). Команда `cargo xtask installer` сама собирает переносную версию, проверяет подписи DLL, SYS и CAT, затем создаёт установщик и файл SHA-256 в `dist`. По умолчанию компилятор ищется в `target\innosetup\ISCC.exe`. Пример проверки с другим путём и отдельным каталогом вывода
-
-```powershell
-cargo xtask installer --iscc 'C:\путь\к\ISCC.exe' --smoke-test --output-dir target\setup-check
-```
-
-Флаг `--smoke-test` добавляет тестовую установку в отдельный каталог внутри `target` до сборки итогового установщика. Проверяются состав, контрольные суммы и удаление файлов без регистрации в Windows, запуска приложения и установки драйвера.
-
-### Проверка и смена версий зависимостей
-
-`cargo xtask deps verify` проверяет уже загруженные файлы в `target/native` и комплект в `target/native/bundle`. Команда сверяет SHA-256, лицензии, состав ZIP с исходниками драйвера, подписи DLL, SYS и CAT, а также соответствие INF и SYS каталогу. Отсутствующий или изменённый файл приводит к ошибке. Проверка не скачивает и не заменяет зависимости.
-
-`cargo xtask deps update` заново загружает файлы по HTTPS во временный каталог, проверяет их и показывает изменения. Без параметров команда сверяет закреплённые версии. Для перехода на выбранную версию укажите один или оба компонента.
-
-```powershell
-cargo xtask deps update --wireguard $version --wireguard-sha256 $zipSha256 --dry-run
-cargo xtask deps update --proton $commit --dry-run
-```
-
-Задайте `$version` в формате `X.Y` или `X.Y.Z`, а `$zipSha256` возьмите из доверенного источника для этого архива WireGuardNT. Для `$commit` нужен полный 40-значный идентификатор коммита ProtonVPN/win-app. Перед обновлением сверьте список файлов в `src/ProtonVPN.CalloutDriver` выбранного коммита с `installer/driver-source.sha256`. Команда пересчитывает суммы перечисленных исходников. Изменения состава файлов требуют отдельной правки списка.
-
-Предпросмотр включён по умолчанию. Чтобы записать изменения, замените `--dry-run` на `--apply`. Проверьте `git diff` для `xtask/src/native.rs`, `src/engine/pins.rs` и `installer/driver-source.sha256`. Для подготовки нового комплекта выполните по порядку `cargo xtask clean --native`, `cargo xtask deps`, `cargo xtask deps verify` и `cargo xtask test native`.
-
-### Очистка результатов сборки
-
-Сначала посмотрите план командой `cargo xtask clean --dry-run`. Без флага предпросмотра команда удаляет файлы комплекта из `target/native/bundle`, копии нативных компонентов в `target/release` и `target/release/deps`, а также оставшиеся тестовые установщики `target/setup-test-*/test.exe`.
-
-| Дополнительный флаг | Что ещё удаляется |
-| --- | --- |
-| `--native` или `--cache` | Загрузки WireGuardNT и ProtonVPN из кеша xtask |
-| `--dist` | Переносная сборка в корне `dist`, комплект текущей версии, её установщик, SHA-256 и соответствующий `update.json` |
-| `--all` | Обе области вместе |
-
-Флаг `--dry-run` работает со всеми вариантами. Перед `--dist` и `--all` сохраните нужные файлы текущего выпуска. Другие версии, сторонние инструменты и неизвестные файлы сохраняются. Очистка не переходит по ссылкам и не удаляет каталоги целиком.
-
-### Дополнительные тесты
-
-Дополнительные тесты запускаются отдельно от `cargo xtask check`. Команда `cargo xtask test all` запускает пять групп по порядку и останавливается при первой ошибке. Нужны рабочий стол Windows и доступ в интернет.
-
-| Команда | Что проверяет |
-| --- | --- |
-| `cargo xtask test native` | Готовит проверенные зависимости в `target/release` и `target/release/deps`. Проверяет комплект и импорт вымышленного профиля (`check_binary`), затем отмену подключения в обоих режимах (`cancel_profile_review`). |
-| `cargo xtask test desktop` | Проверяет один экземпляр, возврат окна, переключение профилей, выход из трея и окна, восстановление свёрнутого окна без значка. Использует временные каталоги и вымышленные профили. |
-| `cargo xtask test performance` | Измеряет время обработки миллиона IP-адресов в режиме Release. |
-| `cargo xtask test deps` | Загружает зависимости в пустой временный кеш, проверяет SHA-256 и подписи через SignTool, сверяет ZIP с исходниками драйвера. |
-| `cargo xtask test network` | Читает локальный шлюз, запрашивает RIPEstat, Re:filter и метаданные GitHub. Для прямого BGP нужен TCP-порт 179. Ошибка прямого подключения считается сбоем даже при успешной загрузке по HTTPS. |
-
-Эти группы не создают VPN-адаптер, не устанавливают драйверы и не меняют сетевые настройки.
+### Ручные проверки
 
 Для проверки прав выполните `cargo test --bin vpn_aggregator --no-run`. Создайте временный ярлык на указанный в выводе тестовый файл из `target/debug/deps` с аргументами `--ignored --exact workflow_tests::desktop_shortcut`. Запустите ярлык от имени администратора и в течение минуты откройте его обычным способом под той же учётной записью. Повторите в обратном порядке. Тест использует профили в памяти и проверяет, что после возврата в редактор «Работа» сохранились черновик и выбор «Дом». Оба процесса должны завершиться с кодом 0.
 
@@ -258,8 +204,8 @@ cargo xtask deps update --proton $commit --dry-run
 
 Тест `local_gateway_lookup` только читает таблицу маршрутов и требует доступного шлюза. На отдельном стенде с VPN повторите три сценария из таблицы в обоих режимах, сначала с текстовым списком, затем со снимком BGP. Проверьте соседние IP на границе исключений, недоступное семейство адресов, повторное подключение после смены сети и возврат к выборочному профилю из трея.
 
-Для подготовки выпуска проверьте версию через `cargo xtask version` и готовность сборки через `cargo xtask release preflight`. Команда `cargo xtask release prepare` последовательно запускает `check`, `installer --smoke-test`, `release sign` и `release verify`. Для подписи понадобится ключ издателя. Готовые файлы остаются в `dist`. Создание черновика (`release draft`) и публикация (`release publish`) выполняются отдельными командами.
+### Выпуск обновлений
 
-Чтобы повторно проверить подписанный `dist/update.json` и установщик через код клиента, выполните `cargo xtask release verify`. После публикации запустите `cargo xtask release verify-published`. Эта команда скачивает метаданные и установщик последнего стабильного выпуска с GitHub. Обе проверки работают без закрытого ключа и не запускают установщик. Подробнее в [руководстве по публикации обновлений](https://github.com/daniilpdd/vpn_aggregator/blob/master/RELEASING.md).
+Порядок подготовки, подписи и публикации описан в [руководстве для издателя](https://github.com/daniilpdd/vpn_aggregator/blob/master/RELEASING.md).
 
 </details>
