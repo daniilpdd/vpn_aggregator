@@ -7,6 +7,7 @@ mod manifest;
 mod native;
 #[path = "../../src/engine/pins.rs"]
 mod pins;
+mod reference;
 mod release;
 mod suites;
 mod version;
@@ -61,7 +62,7 @@ enum Task {
         #[arg(long, global = true)]
         dry_run: bool,
     },
-    /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
+    /// Проверить XTASK.md, OpenSpec и код проекта перед слиянием
     Check,
     /// Очистить промежуточные файлы xtask и остатки тестов установщика
     Clean(clean::Options),
@@ -157,6 +158,9 @@ fn output(cmd: &mut Command) -> Result<String> {
 }
 
 fn check() -> Result<()> {
+    eprintln!("> Проверка XTASK.md по командам и параметрам clap");
+    reference::check()?;
+
     let validate = ["validate", "--all", "--strict"];
     eprintln!("> openspec {}", validate.join(" "));
     run(Command::new("openspec").args(validate))?;
