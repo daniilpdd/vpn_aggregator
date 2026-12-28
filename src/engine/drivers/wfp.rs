@@ -8,10 +8,18 @@ use crate::engine::{
 };
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
-use std::{net::IpAddr, path::Path, ptr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    ptr,
+};
 use windows_sys::{
     Win32::{
-        Foundation::HANDLE, NetworkManagement::WindowsFilteringPlatform::*,
+        Foundation::HANDLE,
+        NetworkManagement::{
+            IpHelper::ConvertInterfaceLuidToIndex, Ndis::NET_LUID_LH, WindowsFilteringPlatform::*,
+        },
+        Networking::WinSock::IPPROTO_UDP,
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
     core::GUID,
@@ -26,11 +34,16 @@ const AUTH: [GUID; 2] = [
     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
 ];
+const OUTBOUND: [GUID; 2] = [
+    FWPM_LAYER_OUTBOUND_IPPACKET_V4,
+    FWPM_LAYER_OUTBOUND_IPPACKET_V6,
+];
 
 enum Action {
     Redirect(GUID, GUID),
     BlockNetwork,
     AllowDirectApp,
+    AllowTransport,
     BlockInterface,
 }
 
@@ -121,7 +134,12 @@ fn condition(
     }
 }
 
-pub(in crate::engine) struct Filters(HANDLE, Option<unsafe extern "system" fn(HANDLE) -> u32>);
+pub(in crate::engine) struct Filters {
+    handle: HANDLE,
+    close: Option<unsafe extern "system" fn(HANDLE) -> u32>,
+    #[cfg(test)]
+    inspect: Option<fn(&FWPM_FILTER0, &[FWPM_FILTER_CONDITION0])>,
+}
 impl Drop for Filters {
     fn drop(&mut self) {
         // Close also aborts an unfinished transaction and releases all dynamic objects.
@@ -131,24 +149,34 @@ impl Drop for Filters {
 
 impl Filters {
     pub fn close(&mut self) -> Result<()> {
-        if let Some(close) = self.1.take() {
-            win_code(unsafe { close(self.0) }).context("Не удалось закрыть сессию WFP")?;
+        if let Some(close) = self.close.take() {
+            win_code(unsafe { close(self.handle) }).context("Не удалось закрыть сессию WFP")?;
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub fn mock(close: unsafe extern "system" fn(HANDLE) -> u32) -> Self {
-        Self(ptr::null_mut(), Some(close))
+        Self {
+            handle: ptr::null_mut(),
+            close: Some(close),
+            inspect: None,
+        }
     }
 
     pub fn activate(
         policy: &Policy,
         apps: &[String],
-        luid: u64,
+        interface: NET_LUID_LH,
         direct: Option<Bindings>,
+        endpoint: SocketAddr,
+        addresses: &[IpNet],
     ) -> Result<Option<Self>> {
-        if apps.is_empty() && policy.unavailable.is_empty() && !policy.restrict_dns {
+        if !policy.kill_switch
+            && apps.is_empty()
+            && policy.unavailable.is_empty()
+            && !policy.restrict_dns
+        {
             return Ok(None);
         }
         let session = FWPM_SESSION0 {
@@ -167,7 +195,12 @@ impl Filters {
                 &session,
                 &mut handle,
             ))?;
-            let filters = Self(handle, Some(FwpmEngineClose0));
+            let filters = Self {
+                handle,
+                close: Some(FwpmEngineClose0),
+                #[cfg(test)]
+                inspect: None,
+            };
             win_code(FwpmTransactionBegin0(handle, 0))?;
             let layer = FWPM_SUBLAYER0 {
                 subLayerKey: SUBLAYER,
@@ -176,9 +209,21 @@ impl Filters {
                 ..Default::default()
             };
             win_code(FwpmSubLayerAdd0(handle, &layer, ptr::null_mut()))?;
+            let luid = interface.Value;
+            if policy.kill_switch {
+                let mut index = 0;
+                win_code(ConvertInterfaceLuidToIndex(&interface, &mut index))?;
+                filters.allow_transport(endpoint)?;
+                for address in addresses {
+                    filters.guard_source(address.addr(), index)?;
+                }
+                for net in policy.protected_networks() {
+                    filters.block_net(net, Some(luid))?;
+                }
+            }
             if !apps.is_empty() {
                 let targets = bindings(policy, luid, direct);
-                let mut bypass_block = [false; 2];
+                let mut bypass_block = [direct.is_some() && policy.kill_switch; 2];
                 if direct.is_some() {
                     for net in &policy.unavailable {
                         bypass_block[usize::from(net.addr().is_ipv6())] = true;
@@ -197,7 +242,7 @@ impl Filters {
                 }
             }
             for &net in &policy.unavailable {
-                filters.block_net(net)?;
+                filters.block_net(net, None)?;
             }
             if policy.restrict_dns {
                 // Prevent the Windows resolver from racing a physical adapter's
@@ -208,7 +253,12 @@ impl Filters {
                     FWP_CONDITION_VALUE0_0 { uint16: 53 },
                 );
                 for layer in AUTH {
-                    filters.block_other_interfaces(layer, port, Some(luid))?;
+                    filters.block_other_interfaces(
+                        layer,
+                        port,
+                        Some(luid),
+                        Action::BlockInterface,
+                    )?;
                 }
             }
             win_code(FwpmTransactionCommit0(handle))?;
@@ -218,7 +268,7 @@ impl Filters {
 
     pub fn health(&self) -> Result<()> {
         let mut layer = ptr::null_mut();
-        win_code(unsafe { FwpmSubLayerGetByKey0(self.0, &SUBLAYER, &mut layer) })?;
+        win_code(unsafe { FwpmSubLayerGetByKey0(self.handle, &SUBLAYER, &mut layer) })?;
         drop(Allocation(layer));
         Ok(())
     }
@@ -240,7 +290,7 @@ impl Filters {
         };
         unsafe {
             win_code(FwpmProviderContextAdd0(
-                self.0,
+                self.handle,
                 &context,
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -254,14 +304,14 @@ impl Filters {
                     ..Default::default()
                 };
                 win_code(FwpmCalloutAdd0(
-                    self.0,
+                    self.handle,
                     &callout,
                     ptr::null_mut(),
                     ptr::null_mut(),
                 ))
                 .context("Регистрация WFP. Проверьте, не занят ли драйвер другим клиентом VPN")?;
                 let mut out = ptr::null_mut();
-                win_code(FwpmCalloutGetByKey0(self.0, &key, &mut out))?;
+                win_code(FwpmCalloutGetByKey0(self.handle, &key, &mut out))?;
                 let result = Allocation(out);
                 ensure!(
                     (*result.0).flags & FWPM_CALLOUT_FLAG_REGISTERED != 0,
@@ -289,8 +339,7 @@ impl Filters {
                     self.add(layer, &mut [app], Action::Redirect(key, CONTEXT[index]))?;
                 }
                 if bypass_block[index] {
-                    // This family has routes but no tunnel address. Only the
-                    // explicitly excluded program on its direct link may pass.
+                    // Исключение действует только на выбранном прямом интерфейсе.
                     let mut link = binding.luid;
                     let local = condition(
                         FWPM_CONDITION_IP_LOCAL_INTERFACE,
@@ -301,7 +350,12 @@ impl Filters {
                 }
             }
             // Never silently fall back to the opposite path for a missing family.
-            self.block_other_interfaces(AUTH[index], app, target.map(|b| b.luid))?;
+            self.block_other_interfaces(
+                AUTH[index],
+                app,
+                target.map(|b| b.luid),
+                Action::BlockInterface,
+            )?;
         }
         Ok(())
     }
@@ -311,15 +365,8 @@ impl Filters {
         layer: GUID,
         scope: FWPM_FILTER_CONDITION0,
         luid: Option<u64>,
+        action: Action,
     ) -> Result<()> {
-        let mut external = condition(
-            FWPM_CONDITION_FLAGS,
-            FWP_UINT32,
-            FWP_CONDITION_VALUE0_0 {
-                uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-            },
-        );
-        external.matchType = FWP_MATCH_FLAGS_NONE_SET;
         if let Some(mut luid) = luid {
             let mut other = condition(
                 FWPM_CONDITION_IP_LOCAL_INTERFACE,
@@ -327,13 +374,64 @@ impl Filters {
                 FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
             );
             other.matchType = FWP_MATCH_NOT_EQUAL;
-            self.add(layer, &mut [scope, other, external], Action::BlockInterface)
+            self.add(layer, &mut [scope, other, external()], action)
         } else {
-            self.add(layer, &mut [scope, external], Action::BlockInterface)
+            self.add(layer, &mut [scope, external()], action)
         }
     }
 
-    fn block_net(&self, net: IpNet) -> Result<()> {
+    // WireGuardNT создаёт UDP-сокет от имени процесса, поднявшего адаптер.
+    // Другие приложения не получают исключение даже для этого же IP и порта.
+    fn allow_transport(&self, endpoint: SocketAddr) -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let id = app_id(exe.to_str().context("Недопустимый путь VPN Aggregator")?)?;
+        let app = condition(
+            FWPM_CONDITION_ALE_APP_ID,
+            FWP_BYTE_BLOB_TYPE,
+            FWP_CONDITION_VALUE0_0 { byteBlob: id.0 },
+        );
+        let udp = condition(
+            FWPM_CONDITION_IP_PROTOCOL,
+            FWP_UINT8,
+            FWP_CONDITION_VALUE0_0 {
+                uint8: IPPROTO_UDP as u8,
+            },
+        );
+        let port = condition(
+            FWPM_CONDITION_IP_REMOTE_PORT,
+            FWP_UINT16,
+            FWP_CONDITION_VALUE0_0 {
+                uint16: endpoint.port(),
+            },
+        );
+        let mut address = Host::from(endpoint.ip());
+        let remote = address.condition(FWPM_CONDITION_IP_REMOTE_ADDRESS);
+        self.add(
+            AUTH[usize::from(endpoint.is_ipv6())],
+            &mut [app, udp, remote, port],
+            Action::AllowTransport,
+        )
+    }
+
+    // ALE проверяет соединения. Дополнительно запрещаем пакетам с исходным
+    // адресом VPN уходить с другого интерфейса при смене маршрута у открытого сокета.
+    fn guard_source(&self, ip: IpAddr, index: u32) -> Result<()> {
+        let mut address = Host::from(ip);
+        let local = address.condition(FWPM_CONDITION_IP_LOCAL_ADDRESS);
+        let mut other = condition(
+            FWPM_CONDITION_INTERFACE_INDEX,
+            FWP_UINT32,
+            FWP_CONDITION_VALUE0_0 { uint32: index },
+        );
+        other.matchType = FWP_MATCH_NOT_EQUAL;
+        self.add(
+            OUTBOUND[usize::from(ip.is_ipv6())],
+            &mut [local, other, external()],
+            Action::BlockInterface,
+        )
+    }
+
+    fn block_net(&self, net: IpNet, luid: Option<u64>) -> Result<()> {
         let mut v4;
         let mut v6;
         let (index, kind, value) = match net {
@@ -365,15 +463,7 @@ impl Filters {
             }
         };
         let remote = condition(FWPM_CONDITION_IP_REMOTE_ADDRESS, kind, value);
-        let mut external = condition(
-            FWPM_CONDITION_FLAGS,
-            FWP_UINT32,
-            FWP_CONDITION_VALUE0_0 {
-                uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-            },
-        );
-        external.matchType = FWP_MATCH_FLAGS_NONE_SET;
-        self.add(AUTH[index], &mut [remote, external], Action::BlockNetwork)
+        self.block_other_interfaces(AUTH[index], remote, luid, Action::BlockNetwork)
     }
 
     fn add(
@@ -391,31 +481,131 @@ impl Filters {
             ..Default::default()
         };
         // Explicit WFP weight ranges within our own dynamic sublayer.
-        // DNS / wrong link > direct app exception > unavailable family.
+        // Транспорт > DNS и неверный интерфейс программы > исключение > сети.
         filter.weight.r#type = FWP_UINT8;
         filter.weight.Anonymous.uint8 = match action {
             Action::BlockNetwork => 1,
             Action::AllowDirectApp => 2,
             Action::BlockInterface => 3,
             Action::Redirect(..) => 4,
+            Action::AllowTransport => 5,
         };
         if let Action::Redirect(key, context) = action {
             filter.flags = FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT;
             filter.Anonymous.providerContextKey = context;
             filter.action.r#type = FWP_ACTION_CALLOUT_TERMINATING;
             filter.action.Anonymous.calloutKey = key;
-        } else if matches!(action, Action::AllowDirectApp) {
+        } else if matches!(action, Action::AllowDirectApp | Action::AllowTransport) {
             filter.action.r#type = FWP_ACTION_PERMIT;
         } else {
             filter.action.r#type = FWP_ACTION_BLOCK;
         }
-        win_code(unsafe { FwpmFilterAdd0(self.0, &filter, ptr::null_mut(), ptr::null_mut()) })
+        #[cfg(test)]
+        if let Some(inspect) = self.inspect {
+            inspect(&filter, conditions);
+            return Ok(());
+        }
+        win_code(unsafe { FwpmFilterAdd0(self.handle, &filter, ptr::null_mut(), ptr::null_mut()) })
+    }
+}
+
+fn external() -> FWPM_FILTER_CONDITION0 {
+    let mut flags = condition(
+        FWPM_CONDITION_FLAGS,
+        FWP_UINT32,
+        FWP_CONDITION_VALUE0_0 {
+            uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+        },
+    );
+    flags.matchType = FWP_MATCH_FLAGS_NONE_SET;
+    flags
+}
+
+enum Host {
+    V4(u32),
+    V6(FWP_BYTE_ARRAY16),
+}
+
+impl From<IpAddr> for Host {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4.into()),
+            IpAddr::V6(v6) => Self::V6(FWP_BYTE_ARRAY16 {
+                byteArray16: v6.octets(),
+            }),
+        }
+    }
+}
+
+impl Host {
+    // Владелец IPv6-адреса живёт до возврата FwpmFilterAdd0.
+    fn condition(&mut self, field: GUID) -> FWPM_FILTER_CONDITION0 {
+        match self {
+            Self::V4(ip) => condition(field, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: *ip }),
+            Self::V6(ip) => condition(
+                field,
+                FWP_BYTE_ARRAY16_TYPE,
+                FWP_CONDITION_VALUE0_0 { byteArray16: ip },
+            ),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_switch_scopes_filters_to_interface_and_transport() -> Result<()> {
+        let mut filters = Filters {
+            handle: ptr::null_mut(),
+            close: None,
+            inspect: Some(|filter, conditions| {
+                assert_eq!(filter.action.r#type, FWP_ACTION_BLOCK);
+                let [net, other, flags] = conditions else {
+                    panic!("ожидались сеть, интерфейс и флаги")
+                };
+                assert_eq!(net.conditionValue.r#type, FWP_V6_ADDR_MASK);
+                assert_eq!(other.matchType, FWP_MATCH_NOT_EQUAL);
+                assert_eq!(other.conditionValue.r#type, FWP_UINT64);
+                assert_eq!(flags.matchType, FWP_MATCH_FLAGS_NONE_SET);
+                // SAFETY: проверены типы полей, владелец условий ещё в стеке.
+                unsafe {
+                    assert_eq!((*net.conditionValue.Anonymous.v6AddrMask).prefixLength, 48);
+                    assert_eq!(*other.conditionValue.Anonymous.uint64, 87);
+                    assert_eq!(
+                        flags.conditionValue.Anonymous.uint32,
+                        FWP_CONDITION_FLAG_IS_LOOPBACK
+                    );
+                }
+            }),
+        };
+        filters.block_net("2001:db8::/48".parse()?, Some(87))?;
+        filters.inspect = Some(|filter, conditions| {
+            assert_eq!(filter.action.r#type, FWP_ACTION_PERMIT);
+            let [app, udp, address, port] = conditions else {
+                panic!("неполное исключение Endpoint")
+            };
+            assert_eq!(app.conditionValue.r#type, FWP_BYTE_BLOB_TYPE);
+            assert_eq!(address.conditionValue.r#type, FWP_UINT32);
+            // SAFETY: значения условий читаются до возврата из allow_transport.
+            unsafe {
+                assert!(!app.conditionValue.Anonymous.byteBlob.is_null());
+                assert_eq!(udp.conditionValue.Anonymous.uint8, 17);
+                assert_eq!(address.conditionValue.Anonymous.uint32, 0xc0000201);
+                assert_eq!(port.conditionValue.Anonymous.uint16, 51820);
+            }
+        });
+        filters.allow_transport("192.0.2.1:51820".parse()?)?;
+        filters.inspect = Some(|filter, conditions| {
+            assert_eq!(filter.action.r#type, FWP_ACTION_BLOCK);
+            assert_eq!(filter.layerKey.data1, OUTBOUND[0].data1);
+            assert_eq!(conditions[1].matchType, FWP_MATCH_NOT_EQUAL);
+            assert_eq!(unsafe { conditions[1].conditionValue.Anonymous.uint32 }, 12);
+        });
+        filters.guard_source("10.0.0.2".parse()?, 12)
+    }
+
     #[test]
     fn direct_bindings_replace_both_tunnel_targets_without_fallback() {
         let addresses = [

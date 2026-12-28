@@ -9,14 +9,34 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Работающий туннель. При уничтожении дожидается освобождения ресурсов.
+/// Результат последней проверки защиты от обхода VPN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillSwitch {
+    /// Профиль не запрашивал защиту.
+    Off,
+    /// Сессия WFP и адаптер доступны. Связь с пиром проверяется отдельно.
+    Active,
+    /// Нет данных адаптера, но сессия WFP остаётся доступной.
+    NoTunnel,
+    /// Нет свежего подтверждения работы WFP.
+    Unverified,
+}
+
+#[derive(Clone, Copy)]
+struct Snapshot {
+    at: Instant,
+    stats: Option<Stats>,
+    protection: KillSwitch,
+}
+
+/// Сессия туннеля и фильтров. При уничтожении дожидается освобождения ресурсов.
 pub struct Session {
     profile_id: [u8; 32],
     pub profile_summary: Option<String>,
     pub warning: Option<&'static str>,
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<Result<()>>>,
-    data: Arc<Mutex<Option<(Instant, Stats)>>>,
+    data: Arc<Mutex<Snapshot>>,
 }
 
 impl Session {
@@ -37,13 +57,19 @@ impl Session {
     pub(super) fn launch<T: 'static>(
         warning: Option<&'static str>,
         profile_id: [u8; 32],
+        kill_switch: bool,
         activate: impl FnOnce() -> Result<T> + Send + 'static,
+        check_filters: fn(&T) -> Result<()>,
         poll: fn(&T) -> Result<Stats>,
         shutdown: fn(T) -> Result<()>,
     ) -> Result<Self> {
         let (ready, started) = mpsc::sync_channel(0);
         let (stop, wait) = mpsc::channel();
-        let data = Arc::new(Mutex::new(None));
+        let data = Arc::new(Mutex::new(Snapshot {
+            at: Instant::now(),
+            stats: None,
+            protection: KillSwitch::Off,
+        }));
         let shared = data.clone();
         let worker = thread::Builder::new()
             .name("WireGuardNT".into())
@@ -57,16 +83,27 @@ impl Session {
                 };
                 let mut first = true;
                 loop {
-                    let snapshot = poll(&resources);
-                    match snapshot {
-                        Ok(stats) => *shared.lock().unwrap() = Some((Instant::now(), stats)),
-                        Err(err) => {
-                            if first {
-                                let _ = ready.send(Err(err));
-                            }
+                    // При обрыве не уничтожаем динамические фильтры. Продолжаем
+                    // проверять их даже при недоступном адаптере.
+                    let filters = check_filters(&resources);
+                    let verified = filters.is_ok();
+                    let result = filters.and_then(|()| poll(&resources));
+                    let (stats, protection) = match result {
+                        Ok(stats) if kill_switch => (Some(stats), KillSwitch::Active),
+                        Ok(stats) => (Some(stats), KillSwitch::Off),
+                        Err(err) if first => {
+                            let _ = ready.send(Err(err));
                             break;
                         }
-                    }
+                        Err(_) if !kill_switch => break,
+                        Err(_) if verified => (None, KillSwitch::NoTunnel),
+                        Err(_) => (None, KillSwitch::Unverified),
+                    };
+                    *shared.lock().unwrap() = Snapshot {
+                        at: Instant::now(),
+                        stats,
+                        protection,
+                    };
                     if first {
                         if ready.send(Ok(())).is_err() {
                             break;
@@ -114,10 +151,25 @@ impl Session {
         Ok(())
     }
 
+    fn snapshot(&self) -> Snapshot {
+        let mut data = *self.data.lock().unwrap();
+        if !self.running() || data.at.elapsed() >= Duration::from_secs(4) {
+            data.stats = None;
+            if data.protection != KillSwitch::Off {
+                data.protection = KillSwitch::Unverified;
+            }
+        }
+        data
+    }
+
+    /// Возвращает состояние защиты запущенной сессии.
+    pub fn kill_switch(&self) -> KillSwitch {
+        self.snapshot().protection
+    }
+
     /// Возвращает данные активной сессии не старше четырёх секунд.
     pub fn stats(&self) -> Option<Stats> {
-        let (when, stats) = (*self.data.lock().ok()?)?;
-        (self.running() && when.elapsed() < Duration::from_secs(4)).then_some(stats)
+        self.snapshot().stats
     }
 }
 impl Drop for Session {

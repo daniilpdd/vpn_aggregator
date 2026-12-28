@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 pub use drivers::callout::install as install_wfp;
 use drivers::{callout, wfp, wireguard_nt};
 use interface::Policy;
-pub use session::Session;
+pub use session::{KillSwitch, Session};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -88,6 +88,7 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         !policy.routes.is_empty(),
         "В Address нет семейства IP выбранных сетей. Проверьте профиль и списки."
     );
+    policy.kill_switch = settings.kill_switch;
     let warning = if inverse {
         (!policy.unavailable.is_empty()).then_some(
             "В Address нет семейства IP для части сетей. В них доступны только исключения.",
@@ -96,7 +97,10 @@ fn compile(settings: &Settings, profile: &str) -> Result<Plan> {
         warning(&policy, &wg, !apps.is_empty())
     };
     let profile_summary = (!explicit || inverse).then(|| {
-        let summary = policy.profile_settings(&wg, dns::supported(), &selected);
+        let mut summary = policy.profile_settings(&wg, dns::supported(), &selected);
+        if policy.kill_switch {
+            summary.push_str("\nKill Switch запретит прямой выход для трафика VPN.");
+        }
         if inverse {
             format!(
                 "Исключения. Напрямую по приложению или IP. Маршрутов VPN — {}.\n{summary}",
@@ -173,20 +177,24 @@ impl Plan {
         let mut session = Session::launch(
             self.warning,
             self.profile_id,
+            self.policy.kill_switch,
             move || self.activate(),
-            |(filters, adapter, _reservation)| {
-                ensure!(windows::tunnel_up(adapter.luid), "Адаптер недоступен");
+            |(filters, _, _)| {
                 if let Some(f) = filters {
                     f.health()?;
                 }
+                Ok(())
+            },
+            |(_, adapter, _)| {
+                ensure!(windows::tunnel_up(adapter.luid), "Адаптер недоступен");
                 adapter.snapshot()
             },
             |(mut filters, mut adapter, reservation)| {
                 // Stop transport first. Always release both native resources even
                 // if one fails, holding the reservation through the LUID check.
                 let down = adapter.down();
-                let wfp = filters.as_mut().map(wfp::Filters::close).transpose();
                 let closed = adapter.close();
+                let wfp = filters.as_mut().map(wfp::Filters::close).transpose();
                 drop(reservation);
                 closed?;
                 down?;
@@ -219,15 +227,17 @@ impl Plan {
             callout::start()?;
         }
         let adapter = wireguard_nt::Adapter::create(&self.wg, endpoint)?;
-        self.policy
-            .install(adapter.luid, &self.wg.address, self.wg.mtu)?;
         let filters = wfp::Filters::activate(
             &self.policy,
             &self.apps,
-            unsafe { adapter.luid.Value },
+            adapter.luid,
             direct,
+            endpoint,
+            &self.wg.address,
         )
         .context("Не удалось применить правила WFP")?;
+        self.policy
+            .install(adapter.luid, &self.wg.address, self.wg.mtu)?;
         adapter.up()?;
         for _ in 0..50 {
             if windows::tunnel_up(adapter.luid) {

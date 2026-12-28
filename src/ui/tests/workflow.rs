@@ -220,6 +220,7 @@ fn exclusion_screens_show_the_direct_path_and_ip_match() -> Result<()> {
     let a = s.create("Home", None)?;
     let b = s.create("Office", None)?;
     s.get_mut(b)?.mode = Mode::Exclude;
+    s.get_mut(b)?.kill_switch = true;
     let list = s.add_list(routes::import(&b"192.0.2.0/24"[..], "test".into())?)?;
     s.bind(b, Resource::Source(list), true)?;
     delivered(&mut app, &ctx, Event::Load(s));
@@ -228,6 +229,10 @@ fn exclusion_screens_show_the_direct_path_and_ip_match() -> Result<()> {
     app.test_ip = "192.0.2.3".into();
     let text = output(&ctx, |ctx| app.draw(ctx));
     assert!(text.lines().any(|line| line == "Напрямую"));
+    assert!(text.contains("Kill Switch") && text.contains("Защита действует"));
+    app.editing = Some(a);
+    let text = output(&ctx, |ctx| app.draw(ctx));
+    assert!(text.contains("Kill Switch") && !text.contains("Защита действует"));
     assert_eq!(app.settings.selected, Some(a));
     Ok(())
 }
@@ -309,7 +314,12 @@ fn cancel_profile_review() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("example.conf");
     std::fs::write(&path, store::sample_config())?;
-    for mode in [Mode::Selective, Mode::Exclude] {
+    for (mode, kill_switch) in [
+        (Mode::Selective, false),
+        (Mode::Selective, true),
+        (Mode::Exclude, false),
+        (Mode::Exclude, true),
+    ] {
         let ctx = Context::default();
         theme(&ctx);
         let mut app = App::default();
@@ -319,8 +329,16 @@ fn cancel_profile_review() -> Result<()> {
         let c = app.settings.add_config(Config::import(&path)?)?;
         app.settings.bind(b, Resource::WireGuard(c), true)?;
         app.settings.get_mut(b)?.mode = mode;
+        app.settings.get_mut(b)?.kill_switch = kill_switch;
         let plan = engine::prepare(&app.settings.rules_for(b)?)?;
         assert!(plan.profile_routes().is_some());
+        assert_eq!(
+            plan.profile_summary
+                .as_deref()
+                .unwrap()
+                .contains("Kill Switch"),
+            kill_switch
+        );
         app.switching = Some(b);
         delivered(&mut app, &ctx, Event::Review(Box::new(plan)));
         for focused in [false, true] {
