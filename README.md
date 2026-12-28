@@ -181,15 +181,19 @@ BGP здесь нужен для разовой загрузки списка. �
 
 Требования к текущему поведению и порядок работы над изменениями описаны в [руководстве по OpenSpec](openspec/README.md).
 
-Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK с компонентом Signing Tools. Запускайте команды из корня проекта. Параметр `--workspace` включает проверки утилиты сборки.
+Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK. Запускайте команды из корня проекта.
+
+Перед слиянием выполните `cargo xtask check`. Понадобятся OpenSpec CLI в `PATH`, rustfmt и Clippy. Команда выводит каждый шаг и останавливается при первой ошибке с ненулевым кодом. Эти же проверки можно запустить по отдельности.
 
 ```powershell
+openspec validate --all --strict
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo build --release
-cargo xtask package
+cargo build --locked --release --package vpn_aggregator
 ```
+
+Упаковка и дополнительные тесты с флагом `--ignored` запускаются отдельно. Для упаковки нужен компонент Windows SDK Signing Tools.
 
 `cargo xtask package` создаёт переносную сборку в `dist`. В неё входят приложение, WireGuardNT, драйвер ProtonVPN Callout, лицензии, README и `ProtonVPN.CalloutDriver-source.zip`. Для другого каталога укажите `--output-dir путь`.
 
