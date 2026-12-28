@@ -125,6 +125,7 @@ fn read_previous(file: &Path) -> Result<Profiles> {
         }: Single = serde_json::from_reader(BufReader::new(File::open(file)?))?;
         let rules = Settings {
             mode,
+            kill_switch: false,
             profile,
             apps,
             lists,
@@ -144,17 +145,21 @@ fn backup(file: &Path, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-// 0.5.1 rejects unknown fields. Keep one snapshot from before the first
-// opt-in, without copying a potentially large catalog on every mode change.
+// Старые версии отклоняют неизвестные поля. Сохраняем одну копию перед
+// первым включением каждой функции, даже если позже её отключат.
 pub fn backup_before_exclusions() -> Result<()> {
-    snapshot_before_exclusions(&path()?)
+    snapshot_once(&path()?, "settings-before-exclusions-")
 }
 
-fn snapshot_before_exclusions(file: &Path) -> Result<()> {
+/// Сохраняет настройки для отката к версии без Kill Switch.
+pub fn backup_before_kill_switch() -> Result<()> {
+    snapshot_once(&path()?, "settings-before-kill-switch-")
+}
+
+fn snapshot_once(file: &Path, prefix: &str) -> Result<()> {
     if !file.try_exists()? {
         return Ok(());
     }
-    let prefix = "settings-before-exclusions-";
     for entry in fs::read_dir(file.parent().context("Нет каталога настроек")?)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(prefix) && entry.file_type()?.is_file() {
@@ -196,10 +201,10 @@ fn enabling_exclusions_keeps_one_compatible_snapshot() {
     let id = profiles.create("Test", None).unwrap();
     write(&file, &profiles).unwrap();
     let old = fs::read(&file).unwrap();
-    snapshot_before_exclusions(&file).unwrap();
+    snapshot_once(&file, "settings-before-exclusions-").unwrap();
     profiles.get_mut(id).unwrap().mode = Mode::Exclude;
     write(&file, &profiles).unwrap();
-    snapshot_before_exclusions(&file).unwrap();
+    snapshot_once(&file, "settings-before-exclusions-").unwrap();
     let copies = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -211,6 +216,33 @@ fn enabling_exclusions_keeps_one_compatible_snapshot() {
         read(&file).unwrap().rules_for(id).unwrap().mode,
         Mode::Exclude
     );
+}
+
+#[test]
+fn kill_switch_is_optional_and_cloned_independently() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("settings.json");
+    let mut profiles = Profiles::default();
+    let home = profiles.create("Дом", None)?;
+    write(&file, &profiles)?;
+    assert!(!fs::read_to_string(&file)?.contains("kill_switch"));
+    let mut profiles = read(&file)?;
+    assert!(!profiles.rules_for(home)?.kill_switch);
+    snapshot_once(&file, "settings-before-kill-switch-")?;
+    profiles.get_mut(home)?.kill_switch = true;
+    let office = profiles.create("Офис", Some(home))?;
+    assert!(profiles.rules_for(office)?.kill_switch);
+    profiles.get_mut(office)?.kill_switch = false;
+    write(&file, &profiles)?;
+    let loaded = read(&file)?;
+    assert!(loaded.rules_for(home)?.kill_switch);
+    assert!(!loaded.rules_for(office)?.kill_switch);
+    let backup = fs::read_dir(dir.path())?
+        .flatten()
+        .find(|f| f.path() != file)
+        .unwrap();
+    assert!(!read(&backup.path())?.rules_for(home)?.kill_switch);
+    Ok(())
 }
 
 #[test]

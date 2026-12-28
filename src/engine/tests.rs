@@ -34,7 +34,9 @@ fn shutdown_waits_for_filters_and_adapter_even_on_startup_error() {
         let result = Session::launch(
             None,
             [0; 32],
+            true,
             open,
+            |_| Ok(()),
             |(_, _, failed)| {
                 ensure!(!failed, "simulated startup error");
                 Ok(Stats::from_peer(0, 0, 0, 0))
@@ -58,7 +60,9 @@ fn disconnect_waits_for_shutdown_and_propagates_failure() {
     let session = Session::launch(
         None,
         [0; 32],
+        false,
         || Ok(()),
+        |_| Ok(()),
         |_| Ok(Stats::from_peer(0, 0, 0, 0)),
         |_| anyhow::bail!("shutdown failed"),
     )
@@ -67,6 +71,98 @@ fn disconnect_waits_for_shutdown_and_propagates_failure() {
         session.disconnect().unwrap_err().to_string(),
         "shutdown failed"
     );
+}
+
+#[test]
+fn kill_switch_survives_adapter_loss_and_reports_filter_failure_until_recovery() -> Result<()> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::SeqCst},
+        },
+        time::Instant,
+    };
+
+    #[derive(Default)]
+    struct Mock {
+        adapter_down: AtomicBool,
+        filters_lost: AtomicBool,
+        closed: AtomicBool,
+    }
+
+    let state = Arc::new(Mock::default());
+    let worker = state.clone();
+    let session = Session::launch(
+        None,
+        [0; 32],
+        true,
+        move || Ok(worker),
+        |s| {
+            ensure!(!s.filters_lost.load(SeqCst), "WFP");
+            Ok(())
+        },
+        |s| {
+            ensure!(!s.adapter_down.load(SeqCst), "WireGuardNT");
+            Ok(Stats::from_peer(0, 1, 2, 0))
+        },
+        |s| {
+            s.closed.store(true, SeqCst);
+            Ok(())
+        },
+    )?;
+    let wait = |expected| {
+        let start = Instant::now();
+        while session.kill_switch() != expected && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.kill_switch(), expected);
+        assert!(session.running() && !state.closed.load(SeqCst));
+        assert_eq!(session.stats().is_some(), expected == KillSwitch::Active);
+    };
+    wait(KillSwitch::Active);
+    state.adapter_down.store(true, SeqCst);
+    wait(KillSwitch::NoTunnel);
+    state.filters_lost.store(true, SeqCst);
+    wait(KillSwitch::Unverified);
+    state.adapter_down.store(false, SeqCst);
+    state.filters_lost.store(false, SeqCst);
+    wait(KillSwitch::Active);
+    state.adapter_down.store(true, SeqCst);
+    wait(KillSwitch::NoTunnel);
+    session.disconnect()?;
+    assert!(state.closed.load(SeqCst));
+    Ok(())
+}
+
+#[test]
+fn kill_switch_follows_vpn_networks_without_app_fallback() -> Result<()> {
+    let mut settings = Settings::default();
+    let protected = |s: &Settings| -> Result<Vec<ipnet::IpNet>> {
+        Ok(compile(s, SAMPLE)?.policy.protected_networks().collect())
+    };
+    assert!(protected(&settings)?.is_empty());
+    settings.kill_switch = true;
+    assert_eq!(
+        protected(&settings)?,
+        wireguard::parse(SAMPLE)?.peer.allowed_ips
+    );
+    settings.add_app(r"C:\Test.exe".into());
+    assert!(protected(&settings)?.is_empty());
+    settings
+        .lists
+        .push(import(&b"192.0.2.0/24 2001:db8::/32"[..], "Сети".into())?);
+    assert_eq!(protected(&settings)?, settings.networks());
+    settings.mode = Mode::Exclude;
+    let nets = protected(&settings)?;
+    for (ip, expected) in [
+        ("192.0.2.255", false),
+        ("192.0.3.0", true),
+        ("2001:db8::7", false),
+        ("2001:db9::1", true),
+    ] {
+        assert_eq!(crate::routes::contains(&nets, ip.parse()?), expected);
+    }
+    Ok(())
 }
 
 #[test]
@@ -283,6 +379,7 @@ fn check_binary() -> Result<()> {
         ..Default::default()
     };
     fs::remove_file(profile)?;
+    settings.kill_switch = true;
     assert!(prepare(&settings)?.profile_routes().is_some());
     settings.add_app(env::current_exe()?.to_string_lossy().into_owned());
     assert!(prepare(&settings)?.profile_routes().is_none());

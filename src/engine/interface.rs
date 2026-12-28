@@ -14,8 +14,11 @@ use windows_sys::Win32::{
     Networking::WinSock::*,
 };
 
+const APP_ROUTE_METRIC: u32 = 60000;
+
 #[derive(Default)]
 pub(super) struct Policy {
+    pub kill_switch: bool,
     pub routes: Vec<(IpNet, u32)>,
     pub unavailable: Vec<IpNet>,
     pub sources: [Option<IpAddr>; 2],
@@ -43,11 +46,18 @@ impl Policy {
                 {
                     policy
                         .routes
-                        .push((IpNet::new(*ip, 0).unwrap().trunc(), 60000));
+                        .push((IpNet::new(*ip, 0).unwrap().trunc(), APP_ROUTE_METRIC));
                 }
             }
         }
         policy
+    }
+
+    // Маршрут привязанных сокетов не распространяет правило на другие программы.
+    pub fn protected_networks(&self) -> impl Iterator<Item = IpNet> {
+        self.routes.iter().filter_map(|&(net, metric)| {
+            (self.kill_switch && metric != APP_ROUTE_METRIC).then_some(net)
+        })
     }
 
     fn push(&mut self, net: IpNet) {

@@ -21,6 +21,9 @@ pub struct Named {
     pub name: String,
     #[serde(default, skip_serializing_if = "Mode::is_selective")]
     pub mode: Mode,
+    /// Блокировать обход VPN при обрыве туннеля этого профиля.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kill_switch: bool,
     pub config: Option<u64>,
     pub apps: BTreeSet<u64>,
     pub enabled: BTreeSet<u64>,
@@ -177,6 +180,7 @@ impl Profiles {
         );
         Ok(Settings {
             mode: p.mode,
+            kill_switch: p.kill_switch,
             profile,
             apps,
             lists,
@@ -406,6 +410,7 @@ impl Profiles {
                 id,
                 name,
                 mode: rules.mode,
+                kill_switch: rules.kill_switch,
                 config,
                 apps,
                 enabled: BTreeSet::new(),
@@ -455,6 +460,7 @@ impl Profiles {
                 id: 0,
                 name: String::new(),
                 mode: Mode::Selective,
+                kill_switch: false,
                 config: None,
                 apps: BTreeSet::new(),
                 enabled: BTreeSet::new(),
