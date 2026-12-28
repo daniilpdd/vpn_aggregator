@@ -34,6 +34,8 @@ const EXTRA: [&str; 4] = [
     about = "Сборка VPN Aggregator для Windows x64"
 )]
 enum Task {
+    /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
+    Check,
     /// Скачать и проверить зависимости Windows
     Deps,
     /// Собрать переносную версию
@@ -59,19 +61,19 @@ enum Task {
 fn main() -> Result<()> {
     let task = Task::parse();
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())?;
-    let sign_tool = native::sign_tool()?;
     match task {
+        Task::Check => check(),
         Task::Deps => {
-            let stage = native::prepare(&sign_tool)?;
+            let stage = native::prepare(&native::sign_tool()?)?;
             println!("Зависимости проверены: {}", stage.display());
             Ok(())
         }
-        Task::Package { output_dir } => package(&output_dir, &sign_tool),
+        Task::Package { output_dir } => package(&output_dir, &native::sign_tool()?),
         Task::Installer {
             smoke_test,
             output_dir,
             iscc,
-        } => installer::build(&output_dir, &iscc, &sign_tool, smoke_test),
+        } => installer::build(&output_dir, &iscc, &native::sign_tool()?, smoke_test),
     }
 }
 
@@ -91,6 +93,37 @@ fn sha256(mut file: impl io::Read) -> Result<String> {
 
 fn cargo() -> Command {
     Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+fn check() -> Result<()> {
+    let validate = ["validate", "--all", "--strict"];
+    eprintln!("> openspec {}", validate.join(" "));
+    run(Command::new("openspec").args(validate))?;
+
+    let step = |args: &[&str]| {
+        eprintln!("> cargo {}", args.join(" "));
+        run(cargo().args(args))
+    };
+    step(&["fmt", "--all", "--check"])?;
+    step(&[
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    step(&["test", "--locked", "--workspace"])?;
+    step(&[
+        "build",
+        "--locked",
+        "--release",
+        "--package",
+        "vpn_aggregator",
+    ])?;
+    println!("Все проверки перед слиянием пройдены.");
+    Ok(())
 }
 
 fn package(out: &Path, sign_tool: &Path) -> Result<()> {
