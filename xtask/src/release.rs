@@ -1,6 +1,6 @@
 //! Только утилита выпуска работает с закрытым ключом издателя.
 use crate::{
-    cargo,
+    DEFAULT_ISCC, DIST, Task, cargo,
     manifest::{self, KEY_FINGERPRINT, Manifest},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,12 @@ use zeroize::Zeroizing;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Выполнить проверки, собрать и протестировать установщик, подписать dist/update.json
+    Prepare {
+        /// Путь к компилятору Inno Setup 7
+        #[arg(long, default_value = DEFAULT_ISCC)]
+        iscc: PathBuf,
+    },
     /// Один раз создать ключ издателя без перезаписи существующего ключа
     Init,
     /// Показать SHA-256 открытого ключа издателя
@@ -25,21 +31,42 @@ pub enum Action {
     Sign,
 }
 
-pub fn run(action: Action) -> Result<()> {
+fn key_path() -> Result<PathBuf> {
     let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?)
         .join("VpnAggregatorRelease");
-    let path = directory.join("signing.key");
+    Ok(directory.join("signing.key"))
+}
+
+pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::Prepare { iscc } => prepare(iscc, crate::execute),
         Action::Init => {
-            fs::create_dir_all(&directory)?;
+            let path = key_path()?;
+            fs::create_dir_all(path.parent().context("Нет каталога ключа выпуска")?)?;
             init(&path)
         }
         Action::Fingerprint => {
-            println!("{}", fingerprint(&read_key(&path)?));
+            println!("{}", fingerprint(&read_key(&key_path()?)?));
             Ok(())
         }
-        Action::Sign => sign(&read_key(&path)?, Path::new("dist")),
+        Action::Sign => sign(&read_key(&key_path()?)?, Path::new(DIST)),
     }
+}
+
+fn prepare(iscc: PathBuf, mut execute: impl FnMut(Task) -> Result<()>) -> Result<()> {
+    eprintln!("> cargo xtask check");
+    execute(Task::Check)?;
+    eprintln!(
+        "> cargo xtask installer --smoke-test --iscc {}",
+        iscc.display()
+    );
+    execute(Task::Installer {
+        smoke_test: true,
+        output_dir: DIST.into(),
+        iscc,
+    })?;
+    eprintln!("> cargo xtask release sign");
+    execute(Task::Release(Action::Sign))
 }
 
 pub fn app_version() -> Result<String> {
@@ -139,6 +166,39 @@ fn signed_manifest(key: &Ed25519KeyPair, dist: &Path, version: &str) -> Result<M
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prepare_checks_then_smoke_tests_then_signs() -> Result<()> {
+        let compiler = Path::new("Inno Setup 7/ISCC.exe");
+        let mut steps = Vec::new();
+        prepare(compiler.into(), |task| {
+            steps.push(task);
+            Ok(())
+        })?;
+        assert!(matches!(
+            steps.as_slice(),
+            [
+                Task::Check,
+                Task::Installer { smoke_test: true, output_dir, iscc },
+                Task::Release(Action::Sign)
+            ] if output_dir == Path::new("dist") && iscc == compiler
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_stops_at_the_first_failure() {
+        for fail_at in 1..=3 {
+            let mut calls = 0;
+            let result = prepare(DEFAULT_ISCC.into(), |_| {
+                calls += 1;
+                ensure!(calls != fail_at, "Ошибка шага {calls}");
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, fail_at);
+        }
+    }
 
     #[test]
     fn release_version_is_from_the_application() {

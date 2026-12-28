@@ -16,6 +16,8 @@ use std::{
 };
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
+const DEFAULT_ISCC: &str = "target/innosetup/ISCC.exe";
+const DIST: &str = "dist";
 const EXE: &str = "vpn_aggregator.exe";
 const NATIVE: [&str; 4] = [
     "wireguard.dll",
@@ -39,7 +41,7 @@ const EXTRA: [&str; 4] = [
 enum Task {
     /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
     Check,
-    /// Управлять ключом издателя и подписывать метаданные выпуска
+    /// Подготовить выпуск, управлять ключом издателя и подписывать метаданные
     #[command(subcommand)]
     Release(release::Action),
     /// Скачать и проверить зависимости Windows
@@ -47,7 +49,7 @@ enum Task {
     /// Собрать переносную версию
     Package {
         /// Каталог переносной сборки
-        #[arg(long, default_value = "dist")]
+        #[arg(long, default_value = DIST)]
         output_dir: PathBuf,
     },
     /// Собрать установщик и файл SHA-256
@@ -56,10 +58,10 @@ enum Task {
         #[arg(long)]
         smoke_test: bool,
         /// Каталог установщика и переносной сборки с номером версии
-        #[arg(long, default_value = "dist")]
+        #[arg(long, default_value = DIST)]
         output_dir: PathBuf,
         /// Путь к компилятору Inno Setup 7
-        #[arg(long, default_value = "target/innosetup/ISCC.exe")]
+        #[arg(long, default_value = DEFAULT_ISCC)]
         iscc: PathBuf,
     },
 }
@@ -67,6 +69,10 @@ enum Task {
 fn main() -> Result<()> {
     let task = Task::parse();
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())?;
+    execute(task)
+}
+
+fn execute(task: Task) -> Result<()> {
     match task {
         Task::Check => check(),
         Task::Release(action) => release::run(action),
