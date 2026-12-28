@@ -5,11 +5,11 @@
 ## Подготовка выпуска
 
 1. Укажите новую версию `X.Y.Z` в Cargo.toml и обновите Cargo.lock. Используйте три числа без ведущих нулей. В тестах `src/updates.rs` укажите предыдущую стабильную версию в `PREVIOUS_RELEASE`. Проверьте CHANGELOG.md и README.md. Выполните проверки из AGENTS.md и `cargo test --locked --example release_update`.
-2. В PowerShell 7 соберите и проверьте установщик. Для этой команды нужен Inno Setup 7, см. README.md.
+2. Соберите и проверьте установщик. Для этой команды нужен Inno Setup 7, см. README.md. Используйте каталог вывода по умолчанию `dist`.
 3. Подпишите метаданные готового файла в том же рабочем каталоге. Утилита сверит контрольную сумму с `.exe.sha256`, затем запишет `dist\update.json`. Она не изменяет установщик и не отправляет файлы в сеть.
 
 ```powershell
-.\installer.ps1 -SmokeTest
+cargo xtask installer --smoke-test
 cargo run --locked --example release_update -- sign
 ```
 

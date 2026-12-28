@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+winreg = "0.56"
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+# Для deflate-flate2 используем тот же Rust-бэкенд, что и приложение.
+flate2 = "1"

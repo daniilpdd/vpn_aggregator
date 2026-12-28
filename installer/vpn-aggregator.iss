@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #error AppVersion must be supplied by installer.ps1
+  #error AppVersion must be supplied by cargo xtask installer
 #endif
 
 [Setup]
