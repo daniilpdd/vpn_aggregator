@@ -1,7 +1,10 @@
 mod installer;
+#[path = "../../src/updates/manifest.rs"]
+mod manifest;
 mod native;
 #[path = "../../src/engine/pins.rs"]
 mod pins;
+mod release;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -36,6 +39,9 @@ const EXTRA: [&str; 4] = [
 enum Task {
     /// Выполнить локальные проверки перед слиянием, включая строгую проверку OpenSpec
     Check,
+    /// Управлять ключом издателя и подписывать метаданные выпуска
+    #[command(subcommand)]
+    Release(release::Action),
     /// Скачать и проверить зависимости Windows
     Deps,
     /// Собрать переносную версию
@@ -63,6 +69,7 @@ fn main() -> Result<()> {
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())?;
     match task {
         Task::Check => check(),
+        Task::Release(action) => release::run(action),
         Task::Deps => {
             let stage = native::prepare(&native::sign_tool()?)?;
             println!("Зависимости проверены: {}", stage.display());
