@@ -18,15 +18,7 @@ pub fn build(out: &Path, iscc: &Path, sign_tool: &Path, smoke: bool) -> Result<(
     let base = format!("VPN-Aggregator-{version}-x64");
     let bundle = out.join(&base);
     package(&bundle, sign_tool)?;
-    for file in [
-        "wireguard.dll",
-        "wfp/ProtonVPN.CalloutDriver.sys",
-        "wfp/protonvpn.calloutdriver.cat",
-    ] {
-        run(Command::new(sign_tool)
-            .args(["verify", "/pa"])
-            .arg(bundle.join(file)))?;
-    }
+    crate::native::verify_signatures(&bundle, sign_tool)?;
 
     let compile = |dir: &Path, name: &str, test: bool| {
         let mut cmd = Command::new(iscc);
