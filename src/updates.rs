@@ -251,7 +251,7 @@ mod tests {
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     const FILE: &[u8] = b"test file only";
-    const PREVIOUS_RELEASE: &str = "0.5.1";
+    const PREVIOUS_RELEASE: &str = "0.6.0";
 
     fn signed() -> (Feed, Manifest) {
         let key = Ed25519KeyPair::generate().unwrap();
