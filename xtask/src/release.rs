@@ -12,12 +12,15 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 use zeroize::Zeroizing;
 
+const VERIFY_TEST: &str = "updates::tests::verify_packaged_update";
+
 #[derive(clap::Subcommand)]
 pub enum Action {
-    /// Выполнить проверки, собрать и протестировать установщик, подписать dist/update.json
+    /// Выполнить проверки, собрать и протестировать установщик, подписать и проверить выпуск
     Prepare {
         /// Путь к компилятору Inno Setup 7
         #[arg(long, default_value = DEFAULT_ISCC)]
@@ -29,6 +32,8 @@ pub enum Action {
     Fingerprint,
     /// Проверить установщик в dist и записать подписанный файл dist/update.json
     Sign,
+    /// Проверить подписанный update.json и установщик в dist через код клиента
+    Verify,
 }
 
 fn key_path() -> Result<PathBuf> {
@@ -50,6 +55,7 @@ pub fn run(action: Action) -> Result<()> {
             Ok(())
         }
         Action::Sign => sign(&read_key(&key_path()?)?, Path::new(DIST)),
+        Action::Verify => verify(),
     }
 }
 
@@ -66,7 +72,50 @@ fn prepare(iscc: PathBuf, mut execute: impl FnMut(Task) -> Result<()>) -> Result
         iscc,
     })?;
     eprintln!("> cargo xtask release sign");
-    execute(Task::Release(Action::Sign))
+    execute(Task::Release(Action::Sign))?;
+    eprintln!("> cargo xtask release verify");
+    execute(Task::Release(Action::Verify))
+}
+
+fn verify() -> Result<()> {
+    let result = cargo()
+        .args([
+            "test",
+            "--release",
+            "--locked",
+            "--package",
+            "vpn_aggregator",
+            "--lib",
+            "--",
+            "--ignored",
+            "--exact",
+            VERIFY_TEST,
+            "--format=pretty",
+            "--color=never",
+        ])
+        .stderr(Stdio::inherit())
+        .output()
+        .context("Не удалось запустить проверку выпуска через Cargo")?;
+    let report = String::from_utf8_lossy(&result.stdout);
+    print!("{report}");
+    ensure!(
+        result.status.success(),
+        "Ошибка проверки выпуска в dist ({})",
+        result.status
+    );
+    confirm_verification(&report)?;
+    println!("Клиент подтвердил подпись, версию, размер и SHA-256 выпуска в dist.");
+    Ok(())
+}
+
+fn confirm_verification(report: &str) -> Result<()> {
+    // Cargo возвращает успех и при пустой выборке тестов.
+    let passed = format!("test {VERIFY_TEST} ... ok");
+    ensure!(
+        report.lines().any(|line| line == passed),
+        "Нет подтверждения, что тест {VERIFY_TEST} пройден"
+    );
+    Ok(())
 }
 
 pub fn app_version() -> Result<String> {
@@ -122,9 +171,8 @@ fn sign(key: &Ed25519KeyPair, dist: &Path) -> Result<()> {
     let manifest = signed_manifest(key, dist, &app_version()?)?;
     write_manifest(dist, &manifest)?;
     println!(
-        "К выпуску v{} приложите update.json и {}.",
-        manifest.version,
-        manifest.filename()
+        "Метаданные выпуска v{} подписаны и записаны в dist/update.json.",
+        manifest.version
     );
     Ok(())
 }
@@ -168,7 +216,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn prepare_checks_then_smoke_tests_then_signs() -> Result<()> {
+    fn prepare_checks_then_smoke_tests_then_signs_and_verifies() -> Result<()> {
         let compiler = Path::new("Inno Setup 7/ISCC.exe");
         let mut steps = Vec::new();
         prepare(compiler.into(), |task| {
@@ -180,7 +228,8 @@ mod tests {
             [
                 Task::Check,
                 Task::Installer { smoke_test: true, output_dir, iscc },
-                Task::Release(Action::Sign)
+                Task::Release(Action::Sign),
+                Task::Release(Action::Verify)
             ] if output_dir == Path::new("dist") && iscc == compiler
         ));
         Ok(())
@@ -188,7 +237,7 @@ mod tests {
 
     #[test]
     fn prepare_stops_at_the_first_failure() {
-        for fail_at in 1..=3 {
+        for fail_at in 1..=4 {
             let mut calls = 0;
             let result = prepare(DEFAULT_ISCC.into(), |_| {
                 calls += 1;
@@ -198,6 +247,14 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(calls, fail_at);
         }
+    }
+
+    #[test]
+    fn verify_requires_a_passing_client_test() {
+        assert!(confirm_verification("running 0 tests\ntest result: ok. 0 passed").is_err());
+        assert!(confirm_verification("test updates::tests::live_published_update ... ok").is_err());
+        assert!(confirm_verification(&format!("test {VERIFY_TEST} ... ignored")).is_err());
+        assert!(confirm_verification(&format!("test {VERIFY_TEST} ... ok\r\n")).is_ok());
     }
 
     #[test]
