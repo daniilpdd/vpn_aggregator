@@ -31,9 +31,45 @@ cargo xtask release prepare
 
 При первой ошибке подготовка останавливается. Если ошибка произошла при подписи, в `dist` могут остаться новый установщик и прежний `update.json`. После устранения причины повторите `cargo xtask release sign` для уже собранного установщика и [проверьте выпуск](#проверка-готового-выпуска).
 
+## Отправка master и тега
+
+Локальный репозиторий и GitHub используют формат объектов Git SHA-256. Ветки `develop` и `master` отслеживают `origin/develop` и `origin/master`. Отправляйте выпуск прямо из корня проекта через SSH. Команды `xtask` не создают теги и не отправляют ветки.
+
+Подготовьте релизный коммит в `master` из тех же исходников, для которых выполнена `cargo xtask release prepare`. Оставаясь на `master`, проверьте формат и адрес отправки. Ожидаемые значения — `sha256` и `git@github.com:daniilpdd/vpn_aggregator.git`. Затем убедитесь, что локальная `master` включает все коммиты `origin/master`.
+
+```powershell
+git rev-parse --show-object-format
+git remote get-url --push origin
+git fetch origin
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось обновить сведения об origin' }
+git merge-base --is-ancestor origin/master master
+if ($LASTEXITCODE -ne 0) { throw 'Проверьте расхождение master и origin/master' }
+```
+
+Создайте аннотированный тег `vX.Y.Z` на вершине `master` и проверьте план отправки. Пример берёт версию пакета `vpn_aggregator` из `Cargo.toml`.
+
+```powershell
+if ((git branch --show-current) -ne 'master' -or (git status --porcelain)) {
+    throw 'Перейдите на master и убедитесь, что рабочее дерево чистое'
+}
+$metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+$version = ($metadata.packages | Where-Object name -eq 'vpn_aggregator').version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Проверьте версию приложения' }
+$tag = "v$version"
+git tag -a $tag master -m "VPN Aggregator $tag"
+if ($LASTEXITCODE -ne 0) { throw 'Проверьте версию и существующие теги' }
+git push --dry-run --atomic origin refs/heads/master "refs/tags/$tag"
+```
+
+Если предпросмотр прошёл успешно и в нём указаны только `master` и нужный тег, отправьте их одной операцией. С `--atomic` Git обновит обе ссылки вместе или отклонит отправку целиком.
+
+```powershell
+git push --atomic origin refs/heads/master "refs/tags/$tag"
+```
+
 ## Черновик и публикация на GitHub
 
-Подготовьте релизный коммит на master и тег `vX.Y.Z`. Отправьте их в публичный репозиторий с учётом [формата Git](#формат-git). Команды xtask не отправляют ветки и не создают теги.
+Переходите к созданию черновика после успешной отправки тега.
 
 Для записи в GitHub нужен авторизованный [GitHub CLI](https://cli.github.com/manual/gh_release_create) с доступом к `daniilpdd/vpn_aggregator`. Добавьте `gh.exe` в PATH или задайте `$env:XTASK_GH = 'C:\путь\к\gh.exe'`. Репозиторий указан в коде клиента и не зависит от локального Git remote.
 
@@ -60,10 +96,6 @@ cargo xtask release prepare
 `cargo xtask release verify-published` запускает сетевой тест клиента `live_published_update`. Он получает `update.json` из Latest на GitHub, проверяет подпись и совпадение версии с `vpn_aggregator` в Cargo.toml, затем скачивает установщик из соответствующего тега и сверяет размер и SHA-256. Если Latest указывает на другую версию или загрузка не удалась, команда возвращает ошибку. Для этой проверки не нужны каталог `dist` и закрытый ключ.
 
 Оба теста проверяют, что обновление доступно для предыдущей версии из `PREVIOUS_RELEASE`, а текущей версии повторная установка не предлагается. Установщик при этом не запускается. Чтобы запросить только метаданные, используйте `cargo test --locked --lib live_updates -- --ignored`. Этот тест допускает отсутствие файла до первой публикации.
-
-## Формат Git
-
-Публичный репозиторий использует SHA-256. Исходная локальная история до публикации 0.5.0 велась в SHA-1. Для следующего выпуска удобнее работать в свежем клоне с Git 2.41 или новее. Если продолжаете работу в исходной копии SHA-1, перенесите историю master и новый тег через `git fast-export` и `git fast-import` в отдельную копию SHA-256. Перед отправкой сверьте файлы и убедитесь, что удалённый master является предком новой вершины. Различие идентификаторов коммитов в двух форматах ожидаемо.
 
 ## Ключ выпусков
 
