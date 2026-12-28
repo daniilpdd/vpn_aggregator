@@ -1,78 +1,13 @@
-use crate::style::*;
-use anyhow::Result;
+//! Экран обновлений и подтверждение установки.
+
+use super::style::*;
+use crate::app::updates::{self, State, Updates};
 use eframe::egui::*;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    thread,
-    time::Duration,
-};
-use vpn_aggregator::updates::{Feed, Installer, REPOSITORY, Release, VERSION};
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Idle,
-    Current,
-    Available(Release),
-    Ready(Installer),
-    Failed(String),
-}
-
-#[derive(Default)]
-struct Progress {
-    bytes: AtomicU64,
-    cancelled: AtomicBool,
-}
-
-struct Job {
-    handle: thread::JoinHandle<Result<State>>,
-    progress: Arc<Progress>,
-    size: Option<u64>,
-}
-
-#[derive(Default)]
-pub struct Updates {
-    state: State,
-    job: Option<Job>,
-}
+use std::time::Duration;
+use vpn_aggregator::updates::{Installer, REPOSITORY, Release, VERSION};
 
 impl Updates {
-    fn start(
-        &mut self,
-        size: Option<u64>,
-        work: impl FnOnce(&Progress) -> Result<State> + Send + 'static,
-    ) {
-        let progress = Arc::<Progress>::default();
-        let shared = progress.clone();
-        self.job = Some(Job {
-            handle: thread::spawn(move || work(&shared)),
-            progress,
-            size,
-        });
-    }
-
-    fn poll(&mut self) {
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.handle.is_finished())
-        {
-            let job = self.job.take().unwrap();
-            let result = job.handle.join();
-            if !job.progress.cancelled.load(Ordering::Relaxed) {
-                self.state = match result {
-                    Ok(Ok(state)) => state,
-                    Ok(Err(err)) => State::Failed(format!("{err:#}")),
-                    Err(_) => State::Failed("Проверка обновлений прервана.".into()),
-                };
-            }
-        }
-    }
-
-    pub fn show(&mut self, ui: &mut Ui, connected: bool) -> Option<Installer> {
+    fn show(&mut self, ui: &mut Ui, connected: bool) -> Option<Installer> {
         self.poll();
         let mut install = false;
         card(ui, |ui| {
@@ -81,14 +16,13 @@ impl Updates {
             label(ui, format!("GitHub Releases   /   {REPOSITORY}"));
             ui.separator();
             if let Some(job) = &self.job {
-                if let Some(size) = job.size {
-                    let bytes = job.progress.bytes.load(Ordering::Relaxed);
+                if let Some((bytes, size)) = job.downloaded() {
                     label(
                         ui,
                         format!(
                             "Загружено {} из {}",
-                            crate::style::size(bytes),
-                            crate::style::size(size)
+                            super::style::size(bytes),
+                            super::style::size(size)
                         ),
                     );
                     ui.add(ProgressBar::new(bytes as f32 / size as f32).show_percentage());
@@ -98,10 +32,10 @@ impl Updates {
                         label(ui, "Проверяем обновления…");
                     });
                 }
-                if job.progress.cancelled.load(Ordering::Relaxed) {
+                if job.cancelled() {
                     label(ui, "Отмена…");
                 } else if secondary(ui, "Отменить") {
-                    job.progress.cancelled.store(true, Ordering::Relaxed);
+                    job.cancel();
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
                 return;
@@ -118,15 +52,7 @@ impl Updates {
                 State::Available(release) => {
                     details(ui, release);
                     if primary(ui, "Скачать обновление") {
-                        let release = release.clone();
-                        self.start(Some(release.size()), move |progress| {
-                            release
-                                .download(|bytes| {
-                                    progress.bytes.store(bytes, Ordering::Relaxed);
-                                    !progress.cancelled.load(Ordering::Relaxed)
-                                })
-                                .map(State::Ready)
-                        });
+                        self.download(release.clone());
                     }
                 }
                 State::Ready(setup) => {
@@ -152,12 +78,7 @@ impl Updates {
                 }
             }
             if self.job.is_none() && secondary(ui, "Проверить обновления") {
-                self.start(None, move |_| {
-                    Ok(match Feed::configured().check()? {
-                        Some(release) => State::Available(release),
-                        None => State::Current,
-                    })
-                });
+                self.check();
             }
             if self.job.is_some() {
                 ui.ctx().request_repaint();
@@ -178,8 +99,21 @@ fn details(ui: &mut Ui, release: &Release) {
     });
 }
 
+impl super::App {
+    pub(super) fn update_page(&mut self, ui: &mut Ui) {
+        if let Some(installer) = self.updates.show(ui, self.session.is_some()) {
+            let session = self.session.take().map(|s| s.tunnel);
+            self.lifecycle(
+                ui.ctx(),
+                "Подготовка к установке",
+                move || updates::install(installer, session),
+            );
+        }
+    }
+}
+
 #[test]
-fn opening_the_page_never_contacts_github_and_cancel_discards_results() {
+fn opening_the_page_never_contacts_github() {
     let mut updates = Updates::default();
     let ctx = Context::default();
     let output = ctx.run(RawInput::default(), |ctx| {
@@ -193,12 +127,4 @@ fn opening_the_page_never_contacts_github_and_cancel_discards_results() {
             |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Проверить обновления")
         )
     );
-    updates.start(None, |_| Ok(State::Current));
-    let job = updates.job.as_ref().unwrap();
-    job.progress.cancelled.store(true, Ordering::Relaxed);
-    while !job.handle.is_finished() {
-        thread::yield_now();
-    }
-    updates.poll();
-    assert!(updates.job.is_none() && matches!(updates.state, State::Idle));
 }

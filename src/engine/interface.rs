@@ -1,4 +1,6 @@
-use super::{dns, nt::family, win_code};
+//! Расчёт сетевой политики и применение маршрутов к адаптеру туннеля.
+
+use super::{dns, win_code};
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use std::{
@@ -206,6 +208,10 @@ fn setup(luid: NET_LUID_LH, ip: IpAddr, mtu: u16, full: bool) -> Result<()> {
     row.WeakHostSend = false;
     win_code(unsafe { SetIpInterfaceEntry(&mut row) })
         .context("Установка MTU и метрики WireGuardNT")
+}
+
+pub(super) fn family(ip: IpAddr) -> u16 {
+    if ip.is_ipv4() { AF_INET } else { AF_INET6 }
 }
 
 pub(super) fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {

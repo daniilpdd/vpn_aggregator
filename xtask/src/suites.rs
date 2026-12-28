@@ -27,13 +27,16 @@ pub fn run(group: Group) -> Result<()> {
             copy_runtime(&stage, release)?;
             copy_runtime(&stage, &release.join("deps"))?;
             ignored(Target::Lib, &["engine::tests::check_binary"])?;
-            ignored(Target::Window, &["workflow_tests::cancel_profile_review"])
+            ignored(
+                Target::Window,
+                &["ui::tests::workflow::cancel_profile_review"],
+            )
         }
         Desktop => ignored(
             Target::Window,
             &[
-                "tray::desktop_tray_and_close",
-                "instance::desktop_window_without_tray",
+                "desktop::tray::desktop_tray_and_close",
+                "desktop::instance::desktop_window_without_tray",
             ],
         ),
         Network => ignored(

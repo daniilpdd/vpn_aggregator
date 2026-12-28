@@ -1,5 +1,5 @@
 //! WireGuard catalog snapshots protected by Windows DPAPI for the current user.
-use crate::wireguard;
+pub(crate) mod wireguard;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};

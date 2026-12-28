@@ -1,3 +1,5 @@
+//! Разбор параметров одного интерфейса и одного пира WireGuard.
+
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ipnet::IpNet;

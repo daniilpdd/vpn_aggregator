@@ -1,9 +1,9 @@
 //! Dynamic WFP session. Only the signed callout driver changes socket bindings.
 //! The Rust process adds policy objects, never handles individual packets.
-use super::{
+use super::put_ip;
+use crate::engine::{
     direct::{Binding, Bindings},
-    interface::Policy,
-    nt::{family, put_ip},
+    interface::{Policy, family},
     win_code,
 };
 use anyhow::{Context, Result, ensure};
@@ -85,7 +85,7 @@ fn app_id(path: &str) -> Result<Allocation<FWP_BYTE_BLOB>> {
     Ok(Allocation(blob))
 }
 
-pub(super) fn check(apps: &[String]) -> Result<()> {
+pub(in crate::engine) fn check(apps: &[String]) -> Result<()> {
     for app in apps {
         app_id(app)?;
     }
@@ -121,7 +121,7 @@ fn condition(
     }
 }
 
-pub(super) struct Filters(HANDLE, Option<unsafe extern "system" fn(HANDLE) -> u32>);
+pub(in crate::engine) struct Filters(HANDLE, Option<unsafe extern "system" fn(HANDLE) -> u32>);
 impl Drop for Filters {
     fn drop(&mut self) {
         // Close also aborts an unfinished transaction and releases all dynamic objects.

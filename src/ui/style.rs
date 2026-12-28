@@ -1,3 +1,5 @@
+//! Тема, элементы управления и представление статистики.
+
 use eframe::egui::*;
 use vpn_aggregator::stats::{State, Stats};
 

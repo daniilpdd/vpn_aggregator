@@ -1,6 +1,6 @@
 //! The eframe window and notification icon share the Win32 UI thread.
 //! No second event loop or pointer into the movable App is needed.
-use crate::profiles::Profiles;
+use crate::app::profiles::Profiles;
 use std::{cell::RefCell, ptr};
 use vpn_aggregator::routes::Mode;
 use windows_sys::Win32::{
@@ -288,7 +288,7 @@ fn menu(hwnd: HWND) {
             show(hwnd);
         }
         if choice == 2 {
-            crate::instance::begin_exit();
+            super::instance::begin_exit();
             // Record exit before waking the hidden window. A pending profile
             // command must not race shutdown or reconnect on the next frame.
             STATE.with_borrow_mut(|slot| {
@@ -368,12 +368,12 @@ fn desktop_child() {
     let Ok(scope) = std::env::var("VPN_AGGREGATOR_TEST_SCOPE") else {
         return;
     };
-    crate::launch(
+    super::launch(
         std::iter::empty(),
         &format!(".desktop.{scope}"),
         || unreachable!(),
-        crate::run_ui,
-        crate::instance::Key::activate,
+        crate::ui::run,
+        super::instance::Key::activate,
     )
     .unwrap();
 }
@@ -419,7 +419,12 @@ fn desktop_tray_and_close() {
     let spawn = |root: &std::path::Path| {
         Isolated(
             Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", "tray::desktop_child", "--nocapture"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "desktop::tray::desktop_child",
+                    "--nocapture",
+                ])
                 .env("VPN_AGGREGATOR_TEST_SCOPE", root.file_name().unwrap())
                 .env("LOCALAPPDATA", root)
                 .spawn()

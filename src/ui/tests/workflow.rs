@@ -1,4 +1,8 @@
 use super::*;
+use vpn_aggregator::{
+    config::Config,
+    routes::{self, Mode},
+};
 
 // Launch this test twice from the same Windows account, once via an ordinary
 // shortcut and once elevated. No settings are read or written in either process.
@@ -37,7 +41,7 @@ fn desktop_shortcut() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
-    launch(
+    crate::desktop::launch(
         std::iter::empty(),
         ".test.shortcut",
         || unreachable!(),
@@ -184,9 +188,9 @@ fn catalog_import_and_cancel_removal() -> Result<()> {
     std::fs::write(&good, "192.0.2.1")?;
     std::fs::write(&bad, "invalid")?;
     let mut s = Profiles::default();
-    assert!(catalog_ui::add_files(&mut s, vec![good.clone(), bad]).is_err());
+    assert!(crate::app::catalog::add_files(&mut s, vec![good.clone(), bad]).is_err());
     assert!(s.catalog.is_empty());
-    catalog_ui::add_files(&mut s, vec![good])?;
+    crate::app::catalog::add_files(&mut s, vec![good])?;
     delivered(&mut app, &ctx, Event::Saved(s.clone(), String::new()));
     assert!(app.settings.items.is_empty() && app.session.is_none());
     app.page = Page::Catalog;
@@ -334,20 +338,33 @@ fn cancel_profile_review() -> Result<()> {
 fn failed_load_blocks_changes_and_keeps_diagnostic() {
     let ctx = Context::default();
     theme(&ctx);
-    let mut app = App::default();
-    let (tx, rx) = mpsc::channel();
-    tx.send(Err(anyhow::anyhow!("Ошибка чтения"))).unwrap();
-    app.task = Some(Task {
-        label: "Загрузка настроек",
-        rx,
-        wait_on_exit: false,
-    });
+    let mut app = App {
+        task: Some(Task::completed(
+            Operation::Load,
+            Err(anyhow::anyhow!("Ошибка чтения")),
+        )),
+        ..Default::default()
+    };
     app.poll(&ctx);
     assert!(app.load_failed);
     app.switch(Page::Profiles, &ctx);
     click_test_button(&ctx, "Создать", |ctx| app.draw(ctx));
     assert!(app.task.is_none() && app.settings.items.is_empty());
     assert!(output(&ctx, |ctx| app.draw(ctx)).contains("Ошибка чтения"));
+}
+
+#[test]
+fn background_failure_does_not_lock_loaded_profiles() {
+    let mut app = App {
+        task: Some(Task::completed(
+            Operation::Background("Загрузка настроек"),
+            Err(anyhow::anyhow!("Ошибка фоновой операции")),
+        )),
+        ..Default::default()
+    };
+    app.poll(&Context::default());
+    assert!(!app.load_failed && app.task.is_none());
+    assert_eq!(app.note.unwrap().0, "Ошибка фоновой операции");
 }
 
 #[test]
