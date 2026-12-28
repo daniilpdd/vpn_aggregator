@@ -1,4 +1,7 @@
-use super::{verified, verify_hash, win_bool};
+use super::{
+    pins::{CAT, INF, SYS},
+    verified, verify_hash, win_bool,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
@@ -16,11 +19,6 @@ use windows_sys::Win32::{
     },
     System::{Services::*, SystemInformation::GetSystemDirectoryW},
 };
-
-const SYS: &str = "BA788FFDC1BD95DD4AA0ECCB1B43A5E512EAE09FB2D8D623E7266BDE65D79E00";
-const CAT: &str = "D241CCF64212232D9FAD0B775B63F93298B3621ABA097A0551945C73782EB9E8";
-// Exact CRLF bytes covered by the signed catalog, not the LF download.
-const INF: &str = "9DD563293C24DF9D52CD29EF87F59498E507828B0C425BDB3674F8D5BB47AFE9";
 
 pub(super) fn package() -> Result<PathBuf> {
     verified("wfp/ProtonVPN.CalloutDriver.sys", SYS)?;

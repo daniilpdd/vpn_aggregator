@@ -181,24 +181,33 @@ BGP здесь нужен для разовой загрузки списка. �
 
 Требования к текущему поведению и порядок работы над изменениями описаны в [руководстве по OpenSpec](openspec/README.md).
 
-Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK с компонентом Signing Tools. Запустите команды из корня проекта в PowerShell.
+Потребуются Rust stable с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK с компонентом Signing Tools. Запускайте команды из корня проекта. Параметр `--workspace` включает проверки утилиты сборки.
 
 ```powershell
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 cargo build --release
-.\package.ps1
+cargo xtask package
 ```
 
-`package.ps1` создаёт переносную сборку в `dist`. Скрипт проверяет SHA-256 зависимостей и сверяет INF и SYS с подписанным каталогом через SignTool. При смене версий обновляйте хеши в скрипте и в `src/engine`. В комплект входят `LICENSE-WireGuardNT.txt`, `LICENSE-Proton.txt` и `ProtonVPN.CalloutDriver-source.zip`.
+`cargo xtask package` создаёт переносную сборку в `dist`. В неё входят приложение, WireGuardNT, драйвер ProtonVPN Callout, лицензии, README и `ProtonVPN.CalloutDriver-source.zip`. Для другого каталога укажите `--output-dir путь`.
 
-Для установщика нужны PowerShell 7 и [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads). Команда `.\installer.ps1 -Iscc 'C:\путь\к\ISCC.exe' -SmokeTest` собирает установщик и файл SHA-256 в `dist`. Без `-Iscc` компилятор ищется в `target\innosetup`. Тестовая установка в `target` проверяет состав, контрольные суммы и удаление файлов без регистрации в Windows и запуска приложения.
+Обе сборки автоматически загружают недостающие зависимости в `target/native`, проверяют SHA-256 всех файлов, включая кешированные, и сверяют INF и SYS с подписанным каталогом через SignTool. Для отдельной проверки выполните `cargo xtask deps`. При смене версий обновите адреса и хеши загрузок в `xtask/src/native.rs`, общие хеши приложения и сборки в `src/engine/pins.rs` и список исходников в `installer/driver-source.sha256`.
 
-После сборки доступны дополнительные проверки.
+Для установщика нужен [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads). Команда `cargo xtask installer` сама собирает переносную версию, проверяет подписи DLL, SYS и CAT, затем создаёт установщик и файл SHA-256 в `dist`. По умолчанию компилятор ищется в `target\innosetup\ISCC.exe`. Пример проверки с другим путём и отдельным каталогом вывода
+
+```powershell
+cargo xtask installer --iscc 'C:\путь\к\ISCC.exe' --smoke-test --output-dir target\setup-check
+```
+
+Флаг `--smoke-test` добавляет тестовую установку в отдельный каталог внутри `target` до сборки итогового установщика. Проверяются состав, контрольные суммы и удаление файлов без регистрации в Windows, запуска приложения и установки драйвера.
+
+После сборки доступны дополнительные проверки. Тест `live_dependencies` загружает файлы WireGuardNT и ProtonVPN в пустой временный кеш, проверяет их через SHA-256 и SignTool и сверяет каждый файл в ZIP с исходниками драйвера.
 
 ```powershell
 cargo test --release --lib check_binary -- --ignored
+cargo test --locked -p xtask live_dependencies -- --ignored
 Copy-Item -LiteralPath target/release/wireguard.dll -Destination target/release/deps/wireguard.dll
 cargo test --release --bin vpn_aggregator cancel_profile_review -- --ignored
 cargo test --lib local_gateway_lookup -- --ignored

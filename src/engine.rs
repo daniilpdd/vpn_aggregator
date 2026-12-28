@@ -3,6 +3,7 @@ mod dns;
 mod driver;
 mod interface;
 mod nt;
+mod pins;
 mod wfp;
 
 use crate::{

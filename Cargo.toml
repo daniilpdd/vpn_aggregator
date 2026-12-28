@@ -1,3 +1,6 @@
+[workspace]
+members = ["xtask"]
+
 [package]
 name = "vpn_aggregator"
 version = "0.6.0"

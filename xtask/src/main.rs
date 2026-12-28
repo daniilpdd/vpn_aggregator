@@ -1,0 +1,147 @@
+mod installer;
+mod native;
+#[path = "../../src/engine/pins.rs"]
+mod pins;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const TARGET: &str = "x86_64-pc-windows-msvc";
+const EXE: &str = "vpn_aggregator.exe";
+const NATIVE: [&str; 4] = [
+    "wireguard.dll",
+    "wfp/ProtonVPN.CalloutDriver.sys",
+    "wfp/protonvpn.calloutdriver.cat",
+    "wfp/ProtonVPN.CalloutDriver.inf",
+];
+const EXTRA: [&str; 4] = [
+    "LICENSE-WireGuardNT.txt",
+    "LICENSE-Proton.txt",
+    "ProtonVPN.CalloutDriver-source.zip",
+    "README.md",
+];
+
+#[derive(Parser)]
+#[command(
+    name = "cargo xtask",
+    bin_name = "cargo xtask",
+    about = "Сборка VPN Aggregator для Windows x64"
+)]
+enum Task {
+    /// Скачать и проверить зависимости Windows
+    Deps,
+    /// Собрать переносную версию
+    Package {
+        /// Каталог переносной сборки
+        #[arg(long, default_value = "dist")]
+        output_dir: PathBuf,
+    },
+    /// Собрать установщик и файл SHA-256
+    Installer {
+        /// Проверить изолированную установку и удаление перед сборкой
+        #[arg(long)]
+        smoke_test: bool,
+        /// Каталог установщика и переносной сборки с номером версии
+        #[arg(long, default_value = "dist")]
+        output_dir: PathBuf,
+        /// Путь к компилятору Inno Setup 7
+        #[arg(long, default_value = "target/innosetup/ISCC.exe")]
+        iscc: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    let task = Task::parse();
+    env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())?;
+    let sign_tool = native::sign_tool()?;
+    match task {
+        Task::Deps => {
+            let stage = native::prepare(&sign_tool)?;
+            println!("Зависимости проверены: {}", stage.display());
+            Ok(())
+        }
+        Task::Package { output_dir } => package(&output_dir, &sign_tool),
+        Task::Installer {
+            smoke_test,
+            output_dir,
+            iscc,
+        } => installer::build(&output_dir, &iscc, &sign_tool, smoke_test),
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<()> {
+    let status = cmd
+        .status()
+        .with_context(|| format!("Не удалось запустить {cmd:?}"))?;
+    ensure!(status.success(), "Ошибка {status} при выполнении {cmd:?}");
+    Ok(())
+}
+
+fn sha256(mut file: impl io::Read) -> Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:X}", hash.finalize()))
+}
+
+fn cargo() -> Command {
+    Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+fn package(out: &Path, sign_tool: &Path) -> Result<()> {
+    let stage = native::prepare(sign_tool)?;
+    let mut build = cargo();
+    build.args([
+        "build",
+        "--locked",
+        "--release",
+        "--package",
+        "vpn_aggregator",
+        "--target",
+        TARGET,
+        "--target-dir",
+        "target",
+    ]);
+    // Учитываем приоритет переменных Cargo только для вложенной сборки.
+    let flags = ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"]
+        .into_iter()
+        .find(|key| env::var_os(key).is_some())
+        .unwrap_or("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS");
+    let mut value = env::var_os(flags).unwrap_or_default();
+    let separator = if flags == "CARGO_ENCODED_RUSTFLAGS" {
+        "\x1f"
+    } else {
+        " "
+    };
+    if !value.is_empty() {
+        value.push(separator);
+    }
+    value.push("-C");
+    value.push(separator);
+    value.push("target-feature=+crt-static");
+    build.env(flags, value);
+    run(&mut build)?;
+
+    fs::create_dir_all(out)?;
+    // Сначала проверяем, что старая копия приложения не занята.
+    fs::copy(
+        Path::new("target").join(TARGET).join("release").join(EXE),
+        out.join(EXE),
+    )?;
+    for dest in [out, Path::new("target/release")] {
+        fs::create_dir_all(dest.join("wfp"))?;
+        for file in NATIVE {
+            fs::copy(stage.join(file), dest.join(file))?;
+        }
+    }
+    for file in EXTRA {
+        fs::copy(stage.join(file), out.join(file))?;
+    }
+    println!("Готово: {}", out.join(EXE).display());
+    Ok(())
+}

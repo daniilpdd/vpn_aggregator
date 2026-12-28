@@ -1,4 +1,4 @@
-use super::{verified, win_bool};
+use super::{pins::DLL_HASH, verified, win_bool};
 use crate::{stats::Stats, windows, wireguard::WireGuard};
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::Library;
@@ -17,8 +17,6 @@ use windows_sys::{
     core::GUID,
 };
 use zeroize::Zeroizing;
-
-const DLL_HASH: &str = "B1B85E072C45D81358BE29D94C599DC76652F912BE8C0F0A41E2D5D89A6461D3";
 
 // wireguard.h 1.1. All fields are integers. The variable-length tail holds
 // exactly one AllowedIp per prefix, immediately after the single Peer.
