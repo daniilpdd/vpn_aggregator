@@ -1,9 +1,12 @@
 //! Manual Windows x64 updates. Trust only the repository and public key
 //! selected at build time. Never use a URL or command line supplied by a release.
+mod manifest;
+
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
+use manifest::version;
+pub use manifest::{KEY_FINGERPRINT, Manifest, REPOSITORY};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -21,57 +24,6 @@ use windows_sys::Win32::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const REPOSITORY: &str = "daniilpdd/vpn_aggregator";
-pub const KEY_FINGERPRINT: &str =
-    "13f1d84f402a677d9d0b34b02309cd668756696601dcb56684c657e9f44ac1d6";
-const MAX_SETUP: u64 = 128 * 1024 * 1024;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub version: String,
-    pub size: u64,
-    pub sha256: String,
-    pub public_key: String,
-    pub signature: String,
-}
-
-fn version(text: &str) -> Result<[u32; 3]> {
-    let mut parts = text.split('.');
-    let mut result = [0; 3];
-    for part in &mut result {
-        let s = parts.next().context("Неполная версия")?;
-        *part = s.parse().context("Ожидалась стабильная версия X.Y.Z")?;
-        ensure!(part.to_string() == s, "Некорректная версия");
-    }
-    ensure!(parts.next().is_none(), "Некорректная версия");
-    Ok(result)
-}
-
-impl Manifest {
-    pub fn filename(&self) -> String {
-        format!("VPN-Aggregator-{}-x64-Setup.exe", self.version)
-    }
-
-    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        version(&self.version)?;
-        ensure!(
-            (1..=MAX_SETUP).contains(&self.size),
-            "Неверный размер установщика"
-        );
-        ensure!(
-            self.sha256.len() == 64 && self.sha256.bytes().all(|x| x.is_ascii_hexdigit()),
-            "Некорректная контрольная сумма SHA-256"
-        );
-        Ok(format!(
-            "VPN Aggregator update v1\n{REPOSITORY}\n{}\n{}\n{}\n",
-            self.filename(),
-            self.size,
-            self.sha256
-        )
-        .into_bytes())
-    }
-}
 
 #[derive(Clone)]
 pub struct Feed {
@@ -299,7 +251,7 @@ mod tests {
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     const FILE: &[u8] = b"test file only";
-    const PREVIOUS_RELEASE: &str = "0.5.1";
+    const PREVIOUS_RELEASE: &str = "0.6.0";
 
     fn signed() -> (Feed, Manifest) {
         let key = Ed25519KeyPair::generate().unwrap();
@@ -358,7 +310,7 @@ mod tests {
         );
         assert!(
             inspect(&Manifest {
-                size: MAX_SETUP + 1,
+                size: manifest::MAX_SETUP + 1,
                 ..manifest.clone()
             })
             .is_err()
