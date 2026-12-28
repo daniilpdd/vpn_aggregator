@@ -3,6 +3,7 @@
 use super::profiles::picker;
 use super::*;
 use crate::app::connection;
+use vpn_aggregator::engine::KillSwitch;
 
 impl App {
     pub(super) fn dashboard(&mut self, ui: &mut Ui) {
@@ -49,6 +50,26 @@ impl App {
             title(ui, "Текущая сессия");
             ui.add_space(6.);
             traffic(ui, self.session.as_ref().and_then(|s| s.tunnel.stats()));
+            if let Some(session) = &self.session {
+                match session.tunnel.kill_switch() {
+                    KillSwitch::Off => {}
+                    KillSwitch::Active => {
+                        ui.colored_label(
+                            TEAL,
+                            "Kill Switch включён. Прямой выход для трафика VPN заблокирован.",
+                        );
+                    }
+                    KillSwitch::NoTunnel => {
+                        ui.colored_label(RED, "Нет данных адаптера. Kill Switch сохраняет блокировку. Кнопка «Отключить» снимет её.");
+                    }
+                    KillSwitch::Unverified => {
+                        ui.colored_label(
+                            RED,
+                            "Не удалось проверить Kill Switch. Трафик может идти напрямую.",
+                        );
+                    }
+                }
+            }
             if let Some(text) = self.session.as_ref().and_then(|s| s.tunnel.warning) {
                 ui.colored_label(RED, text);
             }

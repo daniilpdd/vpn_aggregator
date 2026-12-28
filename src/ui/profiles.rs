@@ -135,6 +135,32 @@ impl App {
                     "Совпадение по IP или программе направит соединение через VPN. Остальной трафик пойдёт напрямую."
                 },
             );
+            ui.separator();
+            let mut enabled = p.kill_switch;
+            if ui
+                .add_enabled(
+                    editable,
+                    Checkbox::new(
+                        &mut enabled,
+                        "Kill Switch — блокировать обход VPN при обрыве",
+                    ),
+                )
+                .changed()
+            {
+                self.edit(ui, move |s| {
+                    if enabled && !s.items.iter().any(|p| p.kill_switch) {
+                        store::backup_before_kill_switch()?;
+                    }
+                    s.get_mut(id)?.kill_switch = enabled;
+                    Ok("Настройка Kill Switch сохранена.".into())
+                });
+            }
+            if p.kill_switch {
+                label(
+                    ui,
+                    "Защита действует только для трафика VPN. Отключение, смена профиля или выход снимают блокировку.",
+                );
+            }
         });
         for section in [Section::Lists, Section::Apps] {
             ui.add_space(4.);

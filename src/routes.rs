@@ -1,3 +1,5 @@
+//! Настройки и правила выбора маршрутов для одного подключения.
+
 use crate::config::Config;
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
@@ -31,6 +33,9 @@ pub struct List {
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Mode::is_selective")]
     pub mode: Mode,
+    /// Запрещает прямой выход для трафика VPN до завершения сессии.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kill_switch: bool,
     pub profile: Option<Config>,
     pub lists: Vec<List>,
     pub apps: Vec<String>,
